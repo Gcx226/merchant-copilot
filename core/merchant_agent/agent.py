@@ -1,0 +1,100 @@
+"""自研 ReAct 循环：模型 ↔ 工具往复，直到模型不再要求调用工具。
+
+一轮对话的消息形状严格按 OpenAI 契约回灌，便于换任何兼容模型：
+- user 消息追加到传入的 `messages`（会话历史，调用方持有并跨轮保存）；
+- 有工具调用时追加 `assistant(tool_calls)`，再按调用顺序追加一条 `role:"tool"`；
+- 没有工具调用的那一轮，正文作为最终 assistant 消息落历史。
+
+事件流（`stream_turn` 逐步 yield，SSE 层原样序列化，故只放 JSON 原生类型）：
+- `{"type": "text_delta", "text": str}`：增量文本，边到边吐，不缓冲；
+- `{"type": "tool_call", "name": str, "arguments": dict}`：开始执行某条工具调用；
+- `{"type": "change_proposal", "change": dict}`：工具暂存了待审批提案；
+- `{"type": "error", "message": str}`：仅用于「触顶步数」等流程性提示；
+- `{"type": "turn_complete", "reason": "end_turn" | "max_steps"}`：本轮结束。
+
+工具失败不抛异常：`dispatch_tool` 的结构化错误 dict 就是回灌给模型的内容，
+只有 `max_steps` 次模型调用都还在要工具时才收尾，并显式告知「已触顶」。
+"""
+
+import json
+from typing import AsyncIterator
+
+from .backend import MerchantBackend
+from .llm import LLMClient
+from .tools import TOOL_SCHEMAS, dispatch_tool
+
+__all__ = ["Agent"]
+
+
+class Agent:
+    def __init__(self, backend: MerchantBackend, llm: LLMClient,
+                 system_prompt: str, max_steps: int = 8):
+        self.backend = backend
+        self.llm = llm
+        self.system_prompt = system_prompt
+        # max_steps 数的是「模型调用次数」，不是工具调用次数：
+        # 单次模型调用可以带回多条工具调用，仍只算一步。
+        self.max_steps = max_steps
+
+    def _run_tool(self, call: dict) -> dict:
+        """执行单条工具调用；连措辞外的意外异常也转成结构化错误，绝不打断整轮。"""
+        try:
+            return dispatch_tool(call["name"], call["arguments"], self.backend)
+        except Exception as e:  # dispatch_tool 已吞掉全部预期异常，这里是最后一道兜底
+            return {"error": "tool_failed", "message": f"{type(e).__name__}: {e}"}
+
+    async def stream_turn(self, messages: list[dict],
+                          user_input: str) -> AsyncIterator[dict]:
+        messages.append({"role": "user", "content": user_input})
+
+        for _ in range(self.max_steps):
+            # 每步重建请求体：system 恒在首条，其余就是 messages 的当前快照，
+            # 不维护第二份可漂移的历史副本。
+            api_messages = [{"role": "system", "content": self.system_prompt}, *messages]
+
+            text_parts: list[str] = []
+            tool_calls: list[dict] = []
+            async for chunk in self.llm.stream_chat(api_messages, TOOL_SCHEMAS):
+                if chunk.get("text"):
+                    text_parts.append(chunk["text"])
+                    # 立刻 yield：前端能看到逐字输出，而不是整轮结束才一次性出现
+                    yield {"type": "text_delta", "text": chunk["text"]}
+                if chunk.get("tool_calls"):
+                    tool_calls.extend(chunk["tool_calls"])
+
+            text = "".join(text_parts)
+            if not tool_calls:
+                messages.append({"role": "assistant", "content": text})
+                yield {"type": "turn_complete", "reason": "end_turn"}
+                return
+
+            messages.append({
+                "role": "assistant",
+                # 带 tool_calls 的 assistant 消息允许 content 为 null
+                "content": text or None,
+                "tool_calls": [
+                    {"id": call["id"], "type": "function",
+                     "function": {"name": call["name"],
+                                  "arguments": json.dumps(call["arguments"],
+                                                          ensure_ascii=False)}}
+                    for call in tool_calls
+                ],
+            })
+
+            for call in tool_calls:
+                yield {"type": "tool_call", "name": call["name"],
+                       "arguments": call["arguments"]}
+                result = self._run_tool(call)
+                if "change_id" in result:
+                    yield {"type": "change_proposal", "change": result}
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(result, ensure_ascii=False),
+                })
+
+        # 触顶：不静默丢轮，先给流程性提示，再以 max_steps 收尾。
+        yield {"type": "error",
+               "message": f"已达到最大步数（{self.max_steps}），本轮在此收尾；"
+                          f"结论可能不完整，建议缩小问题范围或拆分后再问。"}
+        yield {"type": "turn_complete", "reason": "max_steps"}
