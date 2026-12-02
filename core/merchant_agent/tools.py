@@ -156,11 +156,13 @@ def dispatch_tool(name: str, args: dict | str, backend: MerchantBackend) -> dict
     if spec is None:
         return {"error": "unknown_tool", "message": f"未知工具，可用：{sorted(TOOLS)}"}
     if isinstance(args, str):
-        # 模型常把 function.arguments 直接给成字符串（spec §13）：先宽松解析，
-        # 只有 str 输入的 json.loads 会抛 JSONDecodeError，无需宽泛 except。
+        # 模型常把 function.arguments 直接给成字符串（spec §13）：先宽松解析。
+        # json.loads 对 str 输入可能抛：JSONDecodeError（解析失败，是 ValueError 的子类）、
+        # ValueError（超长整数字面量触发 int-string digit 上限）、RecursionError（嵌套过深）。
+        # 三者都要吞掉，才守得住「绝不抛异常」的契约。
         try:
             args = json.loads(args)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return {"error": "invalid_argument", "field": "arguments",
                     "message": "参数不是合法 JSON"}
     try:

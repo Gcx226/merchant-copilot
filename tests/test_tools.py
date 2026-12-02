@@ -175,10 +175,11 @@ def test_non_finite_price_is_invalid_argument():
             "sku": "SKU-001", "new_price": bad, "rationale": "清库存",
             "evidence": ["on_hand=1"]}, b)
         assert r["error"] == "invalid_argument" and r["field"] == "new_price"
-    r = dispatch_tool("propose_promo_campaign", {
-        "sku": "SKU-001", "budget": float("inf"), "rationale": "清库存",
-        "evidence": ["on_hand=1"]}, b)
-    assert r["error"] == "invalid_argument" and r["field"] == "budget"
+    for bad in (float("inf"), float("nan")):
+        r = dispatch_tool("propose_promo_campaign", {
+            "sku": "SKU-001", "budget": bad, "rationale": "清库存",
+            "evidence": ["on_hand=1"]}, b)
+        assert r["error"] == "invalid_argument" and r["field"] == "budget"
     assert b.list_changes() == []
 
 
@@ -204,3 +205,9 @@ def test_malformed_json_string_arguments_is_invalid_argument():
 def test_unknown_tool_still_wins_over_malformed_json():
     r = dispatch_tool("drop_table", "{", SpyBackend(":memory:"))
     assert r["error"] == "unknown_tool"
+
+
+def test_huge_integer_literal_in_json_arguments_is_invalid_argument():
+    """5000 位数字触发 int-string 上限（ValueError，非 JSONDecodeError），仍须结构化返回。"""
+    r = dispatch_tool("get_stock", '{"skus": [' + "9" * 5000 + "]}", SpyBackend(":memory:"))
+    assert r["error"] == "invalid_argument" and r["field"] == "arguments"
