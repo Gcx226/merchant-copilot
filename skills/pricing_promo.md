@@ -15,7 +15,7 @@
 ## 流程
 
 1. 取数：`list_products` 定位 SKU → `get_stock` 看 on_hand / reserved / inbound → `sales_summary`（sku，window_days=30）看 units_sold / revenue / return_rate；要判断是趋势还是单日波动，再调 `sales_trend`（window_days=14）。
-2. 定方向（可售天数用 `inventory_alert` 技能的公式算）：
+2. 定方向（可售天数用「库存告警技能」的公式算）：
    - 可售 > 60 天且销量下滑 → 降价或促销清货。
    - 可售 < 14 天且动销好 → 不建议降价；要收毛利就小幅涨价（≤ 20%），同时提示补货。
    - 退货率 > 10% → 先提示品质问题，不降价，降价只会放大退货。

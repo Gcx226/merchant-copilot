@@ -37,9 +37,7 @@ FIELD_TOKENS = {
     "error", "field", "message", "invalid_argument", "not_found", "tool_failed",
 }
 INTERNAL_TOKENS = {"stage_change", "apply_change"}
-# 技能之间互相引用（"转 `pricing_promo` 技能"）用的是文件名
-SKILL_STEMS = {Path(name).stem for name in SKILL_FILES}
-ALLOWED_TOKENS = set(TOOLS) | FIELD_TOKENS | INTERNAL_TOKENS | SKILL_STEMS
+ALLOWED_TOKENS = set(TOOLS) | FIELD_TOKENS | INTERNAL_TOKENS
 
 
 def _read(name: str) -> str:
@@ -101,7 +99,10 @@ def test_prompt_tokens_reference_only_real_tools():
 
 def test_skills_tokenize_to_real_tools_only():
     for name in SKILL_FILES:
-        unknown = _code_tokens(_read(name)) - ALLOWED_TOKENS
+        tokens = _code_tokens(_read(name))
+        # 非空自检：抽取逻辑失效时不能静默通过（白名单已不含技能文件名）
+        assert tokens, f"{name} 没有抽出任何反引号标识"
+        unknown = tokens - ALLOWED_TOKENS
         assert not unknown, f"{name} 引用了不存在的标识: {sorted(unknown)}"
 
 
@@ -146,6 +147,29 @@ def test_pricing_states_all_four_guardrail_numbers():
     assert re.search(rf"24\s*小时[^\n]{{0,40}}?{MAX_DAILY_PRICE_CHANGES}\s*次", text)
     # 活动预算 ≤ 5000
     assert f"{MAX_PROMO_BUDGET:.0f}" in text
+
+
+def test_pricing_pins_guardrail_direction():
+    """数字对还不够：比较方向也是护栏的一部分。
+
+    期望字符串全部由 guardrails.py 常量拼出，改常量或改符号都会失败；
+    技能现有措辞已满足这些方向，测试只负责把它钉住。
+    """
+    text = _read("pricing_promo.md")
+    floor_ratio = f"{MIN_DISCOUNT_RATIO:g}"
+    ceiling_ratio = f"{1 + MAX_INCREASE_RATIO:g}"
+    # 下探有下限：new_price ≥ list_price × 0.7，基准是标价
+    assert f"new_price ≥ list_price × {floor_ratio}" in text
+    assert f"new_price ≤ list_price × {floor_ratio}" not in text
+    # 上涨有上限：new_price ≤ current_price × 1.2，基准是现价
+    assert f"new_price ≤ current_price × {ceiling_ratio}" in text
+    # 取值区间两端也要带对基准：[list_price 下限, current_price 上限]
+    assert f"[list_price × {floor_ratio}, current_price × {ceiling_ratio}]" in text
+    # 频次 ≤ 2 次：措辞必须是"不超过"
+    assert re.search(
+        rf"24\s*小时内[^\n]{{0,20}}?不超过\s*{MAX_DAILY_PRICE_CHANGES}\s*次", text)
+    # 预算 ≤ 5000：措辞必须是"不超过"
+    assert f"促销预算不超过 {MAX_PROMO_BUDGET:.0f} 元" in text
 
 
 def test_pricing_never_claims_applied():
