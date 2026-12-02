@@ -25,8 +25,8 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None) -> FastAPI:
     app.state.system_prompt = prompt if prompt is not None else system_prompt()
     # 进程内会话表：session_id -> 完整 OpenAI 契约消息历史（本期不持久化）
     app.state.sessions = {}
-    # session_id -> 当前在流式生成的事件生成器；用于下一轮开始前关掉被客户端
-    # 硬断开而遗弃的那个（Starlette 不会替我们关闭 body_iterator）
-    app.state.inflight = {}
+    # session_id -> 该会话上一轮的开始时间戳（time.monotonic）。只存时间戳、不存
+    # 生成器：同会话并发靠「时间戳 + TTL」判定，端点 finally 里清槽，过期即视为空闲
+    app.state.busy = {}
     app.include_router(chat.router)
     return app

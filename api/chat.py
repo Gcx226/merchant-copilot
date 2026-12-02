@@ -5,9 +5,20 @@
 
 会话历史按 `session_id` 存在 `app.state.sessions`（进程内，本期不持久化），
 每个会话一份独立列表，直接交给 Agent 演进——历史只由 Agent 按 OpenAI 契约写入。
+
+两条兜底都在「一轮开始之前」做，且都不碰正在跑的那一轮：
+
+1. 历史修复（`_repair_history`）：客户端硬断开时 Starlette 丢下 body_iterator，
+   既不取消也不 aclose（它停在某个 yield 上就此冻结），端点的 finally 不保证执行，
+   Agent 的 finally 更不会跑，历史会停在悬空的 assistant(tool_calls) 上。开跑前
+   把缺的 tool 回复补齐即可——被遗弃的生成器冻结着不耗算力，修好历史后无害。
+2. 并发保护（`state.busy`）：同会话只允许一轮在跑。不用锁、不打断旧轮，
+   只按「开始时间戳 + TTL」拒绝新请求；槽位在端点 finally 里清掉（best effort），
+   非运行路径（硬断开、进程内取消）由 TTL 兜底。
 """
 
 import json
+import time
 import uuid
 
 from fastapi import APIRouter, Request
@@ -16,11 +27,26 @@ from pydantic import BaseModel
 
 from core.merchant_agent.agent import Agent
 
-__all__ = ["DONE_FRAME", "ChatRequest", "router"]
+__all__ = ["BUSY_MESSAGE", "BUSY_TTL_SECONDS", "DONE_FRAME", "ChatRequest", "router"]
 
 router = APIRouter()
 
 DONE_FRAME = "data: [DONE]\n\n"
+
+# 一次「一轮没跑完」的最长容忍时长（秒）：超过它就认为槽位是上次硬断开留下的死戳。
+# 只看时间戳、不加锁——端点里「查戳 → 打戳」之间没有 await，事件循环内天然原子。
+BUSY_TTL_SECONDS = 120.0
+BUSY_MESSAGE = "该会话正在处理中，请等待本轮结束后再发消息"
+
+# 与 Agent 中断补写的措辞保持一致，前端/模型都把这类回复识别成「结果缺失」
+_INTERRUPTED_TOOL_CONTENT = {"error": "interrupted",
+                             "message": "本轮被中断，工具结果缺失"}
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    # 关掉反向代理缓冲，逐帧下发才有意义
+    "X-Accel-Buffering": "no",
+}
 
 
 class ChatRequest(BaseModel):
@@ -30,39 +56,80 @@ class ChatRequest(BaseModel):
 
 
 def _frame(event: dict) -> str:
-    # ensure_ascii=False：中文原样输出，前端无需再解码；事件本身只含 JSON 原生类型
-    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+    # ensure_ascii=False：中文原样输出，前端无需再解码；
+    # default=str：非 JSON 原生值（datetime 等）降级成字符串，绝不因一帧炸掉整条流
+    return f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
 
 
-async def _close_abandoned(gen) -> None:
-    """关掉被遗弃的事件生成器，让 Agent 的 finally 补齐悬空工具回复。
+def _repair_history(history: list[dict]) -> None:
+    """补齐悬空的 tool 回复；纯函数式副作用，幂等，绝不重排或删除已有消息。
 
-    若它此刻正在另一轮请求里执行（同会话并发），aclose 会抛 RuntimeError：
-    这种情形不能关它，交给它自己的 finally 收尾，本轮照常开始。
+    对每条带 `tool_calls` 的 assistant 消息，检查其后紧跟的 `role:"tool"` 块里
+    是否每个 id 都有 `tool_call_id` 相同的回复；缺的按调用顺序补在本轮最后一条
+    消息之后（若本轮已不在列表尾部，就插在中间——追加到列表末尾会把 tool 回复
+    排到后续轮次之后，那本身就是非法历史）。补写内容与 Agent 的中断占位一致。
     """
-    try:
-        await gen.aclose()
-    except RuntimeError:
-        pass
+    i = 0
+    while i < len(history):
+        message = history[i]
+        calls = message.get("tool_calls") if message.get("role") == "assistant" else None
+        if not calls:
+            i += 1
+            continue
+
+        ids = [call.get("id") for call in calls if call.get("id") is not None]
+        # 本轮的收尾位置：紧跟其后的那一段 tool 消息（不跨过任何其它角色的消息）
+        replied: set[str] = set()
+        end = i + 1
+        while end < len(history) and history[end].get("role") == "tool":
+            tool_call_id = history[end].get("tool_call_id")
+            if tool_call_id in ids:
+                replied.add(tool_call_id)
+            end += 1
+
+        missing = [call_id for call_id in ids if call_id not in replied]
+        if missing:
+            content = json.dumps(_INTERRUPTED_TOOL_CONTENT, ensure_ascii=False)
+            history[end:end] = [
+                {"role": "tool", "tool_call_id": call_id, "content": content}
+                for call_id in missing
+            ]
+        i = end + len(missing)
+
+
+def _busy(started_at: float | None) -> bool:
+    """槽位仍有效（上一轮还在跑）则为 True；空槽或过期死戳视为空闲。"""
+    return started_at is not None and time.monotonic() - started_at < BUSY_TTL_SECONDS
+
+
+def _reject_busy() -> StreamingResponse:
+    """同会话并发：不排队、不打断在跑的那一轮，直接把新请求挡回去。"""
+
+    async def generate():
+        yield _frame({"type": "error", "message": BUSY_MESSAGE})
+        yield DONE_FRAME
+
+    # 不是「干净收尾」，但仍是完整响应的错误路径：前端能自己区分 error 帧与 turn_complete
+    return StreamingResponse(generate(), media_type="text/event-stream",
+                             headers=_SSE_HEADERS)
 
 
 @router.post("/chat")
 async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
     state = request.app.state
     session_id = req.session_id or uuid.uuid4().hex
-    history = state.sessions.setdefault(session_id, [])
 
-    # 上一轮被遗弃的生成器：客户端硬断开时 Starlette 直接丢掉 body_iterator，
-    # 既不取消也不 aclose（它停在某个 yield 上，就此冻结），本端点 generate()
-    # 的 finally 因此不保证执行。不显式关掉它，Agent 的补写就永远跑不到，
-    # 历史会停在悬空的 assistant(tool_calls) 上，下一轮请求不合法。
-    stale = state.inflight.pop(session_id, None)
-    if stale is not None:
-        await _close_abandoned(stale)
+    # 从查戳到这里没有任何 await：查戳与打戳在事件循环内是原子的，无需加锁。
+    if _busy(state.busy.get(session_id)):
+        return _reject_busy()
+
+    history = state.sessions.setdefault(session_id, [])
+    # 上一轮可能被硬断开而没补写工具回复：开跑前把历史修成合法的 OpenAI 契约
+    _repair_history(history)
+    started_at = state.busy[session_id] = time.monotonic()
 
     agent = Agent(state.backend, state.llm, state.system_prompt)
     gen = agent.stream_turn(history, req.message)
-    state.inflight[session_id] = gen
 
     async def generate():
         try:
@@ -78,16 +145,11 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
             # 正常收尾、异常收尾与「调用方主动 aclose」三条路径都走这里：
             # aclose 触发 Agent 的 finally，补齐悬空工具回复，历史才可续写。
             await gen.aclose()
-            if state.inflight.get(session_id) is gen:
-                del state.inflight[session_id]
+            # best effort：只清自己那一轮的槽位，避免误清后来者的戳。
+            # 硬断开时 Starlette 不会关这个生成器，finally 不执行——交给 TTL 过期。
+            if state.busy.get(session_id) == started_at:
+                del state.busy[session_id]
         yield DONE_FRAME
 
-    return StreamingResponse(
-        generate(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            # 关掉反向代理缓冲，逐帧下发才有意义
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return StreamingResponse(generate(), media_type="text/event-stream",
+                             headers=_SSE_HEADERS)

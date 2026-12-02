@@ -1,13 +1,14 @@
-"""`/chat` SSE 接口：事件流、会话隔离、异常兜底与提前关闭。
+"""`/chat` SSE 接口：事件流、会话隔离、异常兜底、历史修复与并发保护。
 
 httpx 0.29 的 ASGITransport 会把整个响应体缓冲后一次性返回，传输层无法复现
-「客户端中途断开」，因此该场景改为直接驱动路由返回的 `StreamingResponse`
-（取若干帧后 `body_iterator.aclose()`），验证端点的 finally 关闭 Agent 生成器、
-由 Agent 补齐悬空的工具回复。
+「客户端中途断开」，因此该场景改为 raw ASGI 驱动（取若干帧后回 `http.disconnect`），
+验证断连后遗留的悬空历史会在下一轮开始前被修复成合法的 OpenAI 契约。
 """
 
 import asyncio
+import copy
 import json
+import time
 
 import httpx
 import pytest
@@ -15,7 +16,8 @@ from starlette.requests import Request
 
 from adapters.sqlite.backend import SQLiteMerchantBackend
 from api.app import create_app
-from api.chat import ChatRequest, _close_abandoned as close_abandoned, chat as chat_endpoint
+from api.chat import (BUSY_MESSAGE, BUSY_TTL_SECONDS, ChatRequest, _repair_history,
+                      chat as chat_endpoint)
 from tests.fakes import ScriptedLLM
 
 DONE = "data: [DONE]"
@@ -257,10 +259,10 @@ async def test_early_close_still_leaves_paired_tool_replies():
     assert json.loads(history[3]["content"])["error"] == "interrupted"
 
 
-@pytest.mark.parametrize("frames", [1, 2])  # 断在第一/第二条工具调用处：历史必然悬空
-async def test_abandoned_stream_is_closed_before_next_turn(frames):
-    """客户端硬断开后，Starlette 丢掉 body_iterator、端点 finally 不保证执行；
-    下一轮开始前必须补写悬空的工具回复，否则发给模型的历史不合法。"""
+@pytest.mark.parametrize("frames", [1, 2])  # 断在第一条/第二条工具调用处：历史必然悬空
+async def test_abandoned_stream_is_repaired_before_next_turn(frames):
+    """客户端硬断开后，Starlette 丢下 body_iterator、端点 finally 不执行；
+    同一会话的下一轮开始前，悬空的工具回复必须被补写成合法历史。"""
     llm = ScriptedLLM([
         [{"tool_calls": [
             {"id": "t1", "name": "get_stock", "arguments": {"skus": ["SKU-012"]}},
@@ -276,40 +278,103 @@ async def test_abandoned_stream_is_closed_before_next_turn(frames):
     announced, replied = tool_reply_pairing(app.state.sessions["d"])
     assert announced == ["t1", "t2"]
     assert set(announced) - set(replied)
+    # 端点 finally 没跑，槽位只能靠 TTL 过期——把时间戳拨回 TTL 之外，
+    # 模拟「客户端过一会儿回来了」（这正是设计里 TTL 兜的那条非运行路径）。
+    assert "d" in app.state.busy
+    app.state.busy["d"] -= BUSY_TTL_SECONDS + 1
 
-    # 同一会话的下一轮：先关掉被遗弃的生成器（Agent 补写 interrupted 回复）再开跑
+    # 同一会话的下一轮：开跑前先修复历史，再交给模型
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post("/chat", json={"session_id": "d", "message": "继续"})
     assert sse_events(resp.text)[-1] == {"type": "turn_complete", "reason": "end_turn"}
 
     announced, replied = tool_reply_pairing(app.state.sessions["d"])
     assert sorted(announced) == sorted(replied) == ["t1", "t2"]
-    # 交给模型的请求里同样是配对的：每个 tool_call_id 都有回复
-    sent_announced, sent_replied = tool_reply_pairing(llm.received[-1]["messages"])
+    # 交给模型的请求里同样是配对的：每个 tool_call_id 都有回复，且回复紧跟本轮 assistant
+    sent = llm.received[-1]["messages"]
+    sent_announced, sent_replied = tool_reply_pairing(sent)
     assert sorted(sent_announced) == sorted(sent_replied) == ["t1", "t2"]
-    assert app.state.inflight == {}  # 收尾后不再留引用
+    assert [m["role"] for m in sent] == [
+        "system", "user", "assistant", "tool", "tool", "user"]
+    assert [m["tool_call_id"] for m in sent[3:5]] == ["t1", "t2"]
+    assert "d" not in app.state.busy  # 正常收尾后槽位已释放
 
 
-async def test_close_abandoned_tolerates_generator_running_elsewhere():
-    """同一会话并发两轮时，旧生成器可能正被另一轮驱动：aclose 会抛
-    RuntimeError，收敛函数必须吞掉它而不是让新请求 500。"""
-    started, release = asyncio.Event(), asyncio.Event()
+def test_repair_history_fills_gaps_in_place_idempotently():
+    """修复的硬性约束：只补不删、不重排、插在「本轮最后一条消息」之后而非列表末尾。"""
+    history = [
+        {"role": "user", "content": "第一问"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "t1", "type": "function",
+             "function": {"name": "get_stock", "arguments": "{}"}},
+            {"id": "t2", "type": "function",
+             "function": {"name": "get_stock", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "t1", "content": "{\"ok\": true}"},
+        {"role": "user", "content": "第二问"},
+    ]
 
-    async def stream():
-        started.set()
-        await release.wait()
-        yield 1
+    _repair_history(history)
 
-    gen = stream()
-    running = asyncio.create_task(gen.__anext__())
-    await started.wait()
-    assert gen.ag_running
+    # t2 插在 t1 之后、第二条 user 之前：追加到列表末尾会排到后续轮次后面，仍非法
+    assert [m["role"] for m in history] == ["user", "assistant", "tool", "tool", "user"]
+    assert [m.get("tool_call_id") for m in history[2:4]] == ["t1", "t2"]
+    assert json.loads(history[2]["content"]) == {"ok": True}  # 已有回复原样不动
+    assert json.loads(history[3]["content"]) == {
+        "error": "interrupted", "message": "本轮被中断，工具结果缺失"}
 
-    await close_abandoned(gen)  # 不抛异常，也不打断那一轮
+    snapshot = copy.deepcopy(history)
+    _repair_history(history)  # 幂等：合法历史不再变化
+    assert history == snapshot
 
-    release.set()
-    assert await running == 1
-    await gen.aclose()
+
+async def test_busy_session_rejects_second_turn_with_error_then_done():
+    """同会话并发：槽位是新鲜的（< TTL）就拒掉新请求，不打断、不排队、不调用模型。"""
+    llm = ScriptedLLM([[{"text": "不该被调用"}]])
+    app, _ = make_app(llm)
+    app.state.busy["s"] = time.monotonic()
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/chat", json={"session_id": "s", "message": "hi"})
+
+    assert resp.status_code == 200
+    assert sse_lines(resp.text) == [
+        f'data: {json.dumps({"type": "error", "message": BUSY_MESSAGE}, ensure_ascii=False)}',
+        DONE,
+    ]
+    assert llm.calls == 0                       # 没有为被拒的请求开跑
+    assert "s" not in app.state.sessions        # 连历史都不建
+    assert "s" in app.state.busy                # 也不误清正在跑那一轮的槽位
+
+
+async def test_stale_busy_stamp_is_accepted_and_overwritten():
+    """死戳（> TTL，通常是硬断开留下的）视为空闲：照常开跑并覆盖新时间戳。"""
+    llm = ScriptedLLM([[{"text": "好"}]])
+    app, _ = make_app(llm)
+    app.state.busy["s"] = time.monotonic() - (BUSY_TTL_SECONDS + 1)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/chat", json={"session_id": "s", "message": "hi"})
+
+    assert sse_events(resp.text)[-1] == {"type": "turn_complete", "reason": "end_turn"}
+    assert app.state.sessions["s"][-1] == {"role": "assistant", "content": "好"}
+    assert "s" not in app.state.busy             # 覆盖旧戳后在本轮收尾时清空
+
+
+async def test_normal_turn_clears_busy_slot():
+    """正常一轮结束后槽位必须清空，否则同会话的第二轮会被自己的死戳挡住。"""
+    llm = ScriptedLLM([[{"text": "一"}], [{"text": "二"}]])
+    app, _ = make_app(llm)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post("/chat", json={"session_id": "s", "message": "a"})
+        assert app.state.busy == {}
+        second = await client.post("/chat", json={"session_id": "s", "message": "b"})
+
+    assert sse_events(first.text)[-1]["type"] == "turn_complete"
+    assert sse_events(second.text)[-1]["type"] == "turn_complete"
+    assert app.state.busy == {}
+    assert len(app.state.sessions["s"]) == 4
 
 
 async def test_create_app_wires_injected_dependencies():
@@ -320,3 +385,4 @@ async def test_create_app_wires_injected_dependencies():
     assert app.state.llm is llm
     assert "不得虚构" in app.state.system_prompt  # 技能与硬规则确实注入
     assert app.state.sessions == {}
+    assert app.state.busy == {}
