@@ -8,11 +8,15 @@
 
 两条兜底都在「一轮开始之前」做，且都不碰正在跑的那一轮：
 
-1. 历史修复（`_repair_history`）：客户端硬断开时 Starlette 丢下 body_iterator，
+1. 丢弃旧轮（`state.turns`）：客户端硬断开时 Starlette 丢下 body_iterator，
    既不取消也不 aclose（它停在某个 yield 上就此冻结），端点的 finally 不保证执行，
-   Agent 的 finally 更不会跑，历史会停在悬空的 assistant(tool_calls) 上。开跑前
-   把缺的 tool 回复补齐即可——被遗弃的生成器冻结着不耗算力，修好历史后无害。
-2. 并发保护（`state.busy`）：同会话只允许一轮在跑。不用锁、不打断旧轮，
+   Agent 的 finally 更不会跑，历史会停在悬空的 assistant(tool_calls) 上。冻结的
+   生成器**不是无害的**：它一旦被循环 GC 回收，`aclose()` 会把 Agent 的 finally
+   跑起来、补写 interrupted 回复——如果那时 `_repair_history` 已经补过同一份，
+   历史里就会出现重复的 tool_call_id（下一条请求直接被模型侧 400）。所以攒着
+   每会话当前轮的生成器，下一次开跑前先显式 aclose 掉，把「补写」固定在修复之前。
+2. 历史修复（`_repair_history`）：在上面那步之后把仍缺的 tool 回复补齐。
+3. 并发保护（`state.busy`）：同会话只允许一轮在跑。不用锁、不打断旧轮，
    只按「开始时间戳 + TTL」拒绝新请求；槽位在端点 finally 里清掉（best effort），
    非运行路径（硬断开、进程内取消）由 TTL 兜底。
 """
@@ -123,6 +127,16 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
     if _busy(state.busy.get(session_id)):
         return _reject_busy()
 
+    # 上一轮的生成器可能被硬断开留下（冻结在某个 yield 上）：先关掉它，让 Agent
+    # 的 finally 把 interrupted 回复补完，再修复历史——顺序反过来就会补出重复回复。
+    stale = state.turns.pop(session_id, None)
+    if stale is not None:
+        try:
+            await stale[1].aclose()
+        except RuntimeError:
+            # 旧轮其实还在跑（只是 TTL 过期了）：不强行打断，交给它自己收尾
+            pass
+
     history = state.sessions.setdefault(session_id, [])
     # 上一轮可能被硬断开而没补写工具回复：开跑前把历史修成合法的 OpenAI 契约
     _repair_history(history)
@@ -149,7 +163,14 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
             # 硬断开时 Starlette 不会关这个生成器，finally 不执行——交给 TTL 过期。
             if state.busy.get(session_id) == started_at:
                 del state.busy[session_id]
+            entry = state.turns.get(session_id)
+            # 用开始时间戳认领：万一旧轮的 finally 跑得比新一轮注册还晚，别误删
+            if entry is not None and entry[0] == started_at:
+                del state.turns[session_id]
         yield DONE_FRAME
 
-    return StreamingResponse(generate(), media_type="text/event-stream",
+    turn = generate()
+    # 存下生成器本体，好让下一次开跑前能显式 aclose（见端点开头的 stale 处理）
+    state.turns[session_id] = (started_at, turn)
+    return StreamingResponse(turn, media_type="text/event-stream",
                              headers=_SSE_HEADERS)
