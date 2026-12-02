@@ -4,9 +4,10 @@ from datetime import date, datetime, timedelta, timezone
 
 from adapters.sqlite.db import init_db
 from adapters.sqlite.seed import ensure_seeded
-from core.merchant_agent.types import (ChangeProposal, Product, SalesSummary,
-                                      SalesTrend, StagedChange, StockItem,
-                                      TrendPoint)
+from core.merchant_agent.errors import AlreadyDecided, ChangeNotFound
+from core.merchant_agent.types import (AppliedChange, ChangeProposal, Product,
+                                      SalesSummary, SalesTrend, StagedChange,
+                                      StockItem, TrendPoint)
 
 
 class SQLiteMerchantBackend:
@@ -117,6 +118,76 @@ class SQLiteMerchantBackend:
             (sku, cutoff),
         ).fetchone()
         return row[0]
+
+    # 决策侧：唯一会改动 products 的入口，只供审批 API 调用，绝不进工具注册表
+    def _pending_change(self, change_id: str) -> StagedChange:
+        """取变更并要求仍为 pending；未知 id / 已决策分别抛领域异常。"""
+        change = self.get_change(change_id)
+        if change is None:
+            raise ChangeNotFound(f"变更不存在: {change_id}")
+        if change.status != "pending":
+            raise AlreadyDecided(f"变更已处理: {change.status}")
+        return change
+
+    def _audit(self, change_id: str, action: str, actor: str | None, detail: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO audit_log (change_id, action, actor, detail, created_at) VALUES (?,?,?,?,?)",
+            (change_id, action, actor, json.dumps(detail, ensure_ascii=False),
+             datetime.now(timezone.utc).isoformat()),
+        )
+
+    def apply_change(self, change_id: str, approver: str) -> AppliedChange:
+        """把 pending 变更置为 applied：价格类改商品价，活动类只落决策与审计。
+
+        护栏由审批 API 在调用前评估（本方法不再复核）。商品更新、状态更新与
+        审计写入在同一事务内提交，任一步失败即整体回滚。
+        """
+        change = self._pending_change(change_id)
+        product = self.get_product(change.proposal.sku)
+        if product is None:
+            raise ChangeNotFound(f"SKU 不存在: {change.proposal.sku}")
+
+        before = {"current_price": product.current_price, "status": product.status}
+        after = dict(before)
+        if change.proposal.kind == "price":
+            after["current_price"] = float(change.proposal.payload["new_price"])
+        elif change.proposal.kind == "promo":
+            after["status"] = "on_sale"  # 活动生效仅记录决策，不改动商品表
+
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            if change.proposal.kind == "price":
+                self.conn.execute("UPDATE products SET current_price = ? WHERE sku = ?",
+                                  (after["current_price"], product.sku))
+            self.conn.execute(
+                "UPDATE changes SET status='applied', decided_at=?, decided_by=? WHERE id=?",
+                (now, approver, change_id))
+            self._audit(change_id, "applied", approver,
+                        {"sku": product.sku, "kind": change.proposal.kind,
+                         "before": before, "after": after})
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return AppliedChange(id=change_id, applied_at=now, before=before, after=after)
+
+    def reject_change(self, change_id: str, approver: str, reason: str) -> StagedChange:
+        """把 pending 变更置为 rejected：记录驳回人与原因，不改动商品。"""
+        change = self._pending_change(change_id)
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            self.conn.execute(
+                "UPDATE changes SET status='rejected', decided_at=?, decided_by=?,"
+                " reject_reason=? WHERE id=?",
+                (now, approver, reason, change_id))
+            self._audit(change_id, "rejected", approver,
+                        {"sku": change.proposal.sku, "kind": change.proposal.kind,
+                         "reason": reason})
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return self.get_change(change_id)
 
     @staticmethod
     def _change(row) -> StagedChange:

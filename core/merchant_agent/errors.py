@@ -2,7 +2,7 @@
 
 
 class ChangeNotFound(LookupError):
-    """变更 id 不存在，或变更所指向的 SKU 不存在。"""
+    """指定的变更不存在。"""
 
 
 class AlreadyDecided(RuntimeError):
