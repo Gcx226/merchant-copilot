@@ -36,15 +36,23 @@ def test_promo_budget_cap():
     assert [x.rule for x in check_guardrails(promo, PRODUCT, 0)] == ["max_promo_budget"]
 
 
-# 计数接口：护栏的 24 小时频次数据源（audit_log 的 detail 由 Task 8 以
-# json.dumps(..., ensure_ascii=False) 默认分隔符写入，LIKE 模式须与之对齐）
-def _log(backend, action, sku, when):
+# 计数接口：护栏的 24 小时频次数据源。变更类型与 SKU 以 changes 表为准，
+# audit_log 只记录「已生效」动作，两表通过 audit_log.change_id = changes.id 关联。
+def _applied(backend, change_id, kind, sku, when, action="applied"):
+    stamp = when.isoformat()
+    backend.conn.execute(
+        "INSERT INTO changes (id, kind, sku, payload, rationale, evidence,"
+        " status, created_at, decided_at, decided_by, reject_reason)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (change_id, kind, sku, json.dumps({"new_price": 95.0}), "测试", "[]",
+         "applied", stamp, stamp, "ops@acme", None),
+    )
     backend.conn.execute(
         "INSERT INTO audit_log (change_id, action, actor, detail, created_at)"
         " VALUES (?,?,?,?,?)",
-        ("chg-1", action, "ops@acme",
+        (change_id, action, "ops@acme",
          json.dumps({"sku": sku, "before": {}, "after": {}}, ensure_ascii=False),
-         when.isoformat()),
+         stamp),
     )
     backend.conn.commit()
 
@@ -52,12 +60,22 @@ def _log(backend, action, sku, when):
 def test_recent_price_changes_counts_applied_within_window():
     b = SQLiteMerchantBackend(":memory:")
     now = datetime.now(timezone.utc)
-    _log(b, "applied", "SKU-001", now - timedelta(hours=1))
-    _log(b, "applied", "SKU-001", now - timedelta(hours=23))
-    _log(b, "applied", "SKU-001", now - timedelta(hours=30))   # 窗口外
-    _log(b, "applied", "SKU-002", now - timedelta(hours=1))    # 其他 SKU
-    _log(b, "rejected", "SKU-001", now - timedelta(hours=1))   # 非 applied
+    _applied(b, "chg-1", "price", "SKU-001", now - timedelta(hours=1))
+    _applied(b, "chg-2", "price", "SKU-001", now - timedelta(hours=23))
+    _applied(b, "chg-3", "price", "SKU-001", now - timedelta(hours=30))   # 窗口外
+    _applied(b, "chg-4", "price", "SKU-002", now - timedelta(hours=1))    # 其他 SKU
+    _applied(b, "chg-5", "price", "SKU-001", now - timedelta(hours=1), action="rejected")
 
     assert b.recent_price_changes("SKU-001") == 2
     assert b.recent_price_changes("SKU-001", hours=48) == 3
     assert b.recent_price_changes("SKU-999") == 0
+
+
+def test_recent_price_changes_ignores_promo_and_out_of_window():
+    b = SQLiteMerchantBackend(":memory:")
+    now = datetime.now(timezone.utc)
+    _applied(b, "chg-a", "price", "SKU-001", now - timedelta(hours=1))
+    _applied(b, "chg-b", "promo", "SKU-001", now - timedelta(hours=1))    # 活动不占价格配额
+    _applied(b, "chg-c", "price", "SKU-001", now - timedelta(hours=48))   # 窗口外
+
+    assert b.recent_price_changes("SKU-001") == 1

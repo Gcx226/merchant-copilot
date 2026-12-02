@@ -101,17 +101,20 @@ class SQLiteMerchantBackend:
         return [self._change(r) for r in rows]
 
     def recent_price_changes(self, sku: str, hours: int = 24) -> int:
-        """窗口内该 SKU 已生效的变更次数（防护栏频次校验用）。
+        """窗口内该 SKU 已生效的价格变更次数（防护栏频次校验用）。
 
-        audit_log.detail 由 json.dumps(..., ensure_ascii=False) 默认分隔符写入，
-        形如 {"sku": "SKU-001", ...}；created_at 与 Python isoformat 同格式，
-        因此在 Python 侧算 cutoff 后按字符串比较，不依赖 SQLite 的 datetime('now')。
+        仅统计 kind = 'price' 的变更，通过 changes 表 join 判定类型与 SKU：
+        audit_log 只提供「已生效」这一动作事实，不再用 detail LIKE 匹配 SKU，
+        因此与 detail 的 JSON 分隔符格式解耦，活动（promo）审批也不占用本配额。
+        created_at 与 Python isoformat 同格式，故 cutoff 在 Python 侧算好后按
+        字符串比较，不依赖 SQLite 的 datetime('now')。
         """
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
         row = self.conn.execute(
-            "SELECT COUNT(*) FROM audit_log WHERE action = 'applied'"
-            " AND detail LIKE ? AND created_at >= ?",
-            (f'%"sku": "{sku}"%', cutoff),
+            "SELECT COUNT(*) FROM audit_log a JOIN changes c ON c.id = a.change_id"
+            " WHERE a.action = 'applied' AND c.kind = 'price' AND c.sku = ?"
+            " AND a.created_at >= ?",
+            (sku, cutoff),
         ).fetchone()
         return row[0]
 
