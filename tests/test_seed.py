@@ -26,3 +26,12 @@ def test_sku_012_is_low_stock_high_sales():
     units = conn.execute("SELECT SUM(units) FROM sales WHERE sku='SKU-012'").fetchone()[0]
     assert on_hand < 60
     assert units > 200
+
+
+def test_product_titles_start_with_own_category():
+    conn = init_db(":memory:")
+    ensure_seeded(conn)
+    rows = conn.execute("SELECT title, category FROM products").fetchall()
+    assert len(rows) == 30
+    for title, category in rows:
+        assert title.startswith(category + "·")

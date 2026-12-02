@@ -4,11 +4,15 @@ import random
 import sqlite3
 from datetime import date, timedelta
 
-CATEGORIES = ["户外装备", "厨房家电", "个护美妆"]
-NOUNS = ["帐篷", "睡袋", "炉具", "水壶", "头灯", "登山杖", "防潮垫", "保温杯",
-         "电煮锅", "空气炸锅", "破壁机", "电水壶", "咖啡机", "养生壶", "打蛋器",
-         "精华液", "面霜", "洁面乳", "防晒霜", "面膜", "唇膏", "眼霜", "爽肤水",
-         "洗发水", "护发素", "沐浴露", "身体乳", "牙膏", "剃须刀", "梳子"]
+CATEGORY_NOUNS = {
+    "户外装备": ["帐篷", "睡袋", "炉具", "水壶", "头灯", "登山杖", "防潮垫", "保温杯",
+                 "折叠椅", "野餐垫"],
+    "厨房家电": ["电煮锅", "空气炸锅", "破壁机", "电水壶", "咖啡机", "养生壶", "打蛋器",
+                 "电饭煲", "微波炉", "电磁炉"],
+    "个护美妆": ["洗发水", "护发素", "沐浴露", "身体乳", "牙膏", "精华液", "面霜",
+                 "洁面乳", "防晒霜", "面膜"],
+}
+CATEGORIES = list(CATEGORY_NOUNS)
 
 
 def ensure_seeded(conn: sqlite3.Connection) -> None:
@@ -20,11 +24,12 @@ def ensure_seeded(conn: sqlite3.Connection) -> None:
     for i in range(1, 31):
         sku = f"SKU-{i:03d}"
         category = CATEGORIES[(i - 1) // 10]
+        noun = CATEGORY_NOUNS[category][(i - 1) % 10]
         list_price = round(rng.uniform(39, 1299), 2)
         current_price = list_price
         conn.execute(
             "INSERT INTO products VALUES (?,?,?,?,?,?,?)",
-            (sku, f"{category}·{NOUNS[i - 1]}", category, list_price, current_price, "CNY", "on_sale"),
+            (sku, f"{category}·{noun}", category, list_price, current_price, "CNY", "on_sale"),
         )
         on_hand = rng.randint(80, 400)
         if sku == "SKU-012":
