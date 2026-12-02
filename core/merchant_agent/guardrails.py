@@ -4,6 +4,8 @@
 不读自然语言，也不做任何数据库访问（近期次数由调用方查好后传入）。
 """
 
+import math
+
 from pydantic import BaseModel
 
 from .types import ChangeProposal, Product
@@ -35,6 +37,12 @@ def check_guardrails(proposal: ChangeProposal, product: Product,
                 rule="invalid_price",
                 message=f"新价格必须为正数，当前 {raw_price} 元"))
             return out
+        if not math.isfinite(new_price):
+            # NaN/inf 能通过 float()，且与任何数比较恒为 False，会绕过全部阈值校验
+            out.append(Violation(
+                rule="invalid_price",
+                message=f"新价格必须为有限数值，当前 {new_price} 元"))
+            return out
         if new_price <= 0:
             out.append(Violation(
                 rule="invalid_price",
@@ -61,14 +69,19 @@ def check_guardrails(proposal: ChangeProposal, product: Product,
                         f"当前 {recent_price_changes_24h} 次",
                 limit=MAX_DAILY_PRICE_CHANGES, actual=recent_price_changes_24h))
     elif proposal.kind == "promo":
-        raw_budget = proposal.payload.get("budget", 0)
+        raw = proposal.payload.get("budget", 0)
         try:
-            budget = float(raw_budget)
+            budget = float(raw)
         except (TypeError, ValueError):
             # 非数字预算同样 fail closed：判违规并跳过预算比较
-            out.append(Violation(rule="invalid_budget", message="预算必须为数字"))
+            out.append(Violation(rule="invalid_budget",
+                                 message=f"预算必须为数字，当前 {raw!r}"))
         else:
-            if budget > MAX_PROMO_BUDGET:
+            if not math.isfinite(budget):
+                # 同上：NaN/inf 无法被 "> 上限" 拦住
+                out.append(Violation(rule="invalid_budget",
+                                     message=f"预算必须为有限数值，当前 {budget}"))
+            elif budget > MAX_PROMO_BUDGET:
                 out.append(Violation(
                     rule="max_promo_budget",
                     message=f"活动预算超过上限 {MAX_PROMO_BUDGET:.0f} 元，"

@@ -62,6 +62,32 @@ def test_invalid_budget_non_numeric_fails_closed():
     assert [x.rule for x in check_guardrails(promo, PRODUCT, 0)] == ["invalid_budget"]
 
 
+# NaN / inf 能通过 float()，但与任何数比较恒为 False（`nan <= 0` 为假、
+# `inf > 上限` 为真或 `nan > 上限` 为假），因此必须显式要求有限数值。
+def test_invalid_price_nan_fails_closed():
+    assert [x.rule for x in check_guardrails(price_proposal(float("nan")),
+                                             PRODUCT, 0)] == ["invalid_price"]
+
+
+def test_invalid_price_inf_fails_closed():
+    assert [x.rule for x in check_guardrails(price_proposal(float("inf")),
+                                             PRODUCT, 0)] == ["invalid_price"]
+
+
+def test_invalid_budget_nan_fails_closed():
+    promo = ChangeProposal(kind="promo", sku="SKU-001", payload={"budget": float("nan")},
+                           rationale="预算脏数据", evidence=["e"])
+    assert [x.rule for x in check_guardrails(promo, PRODUCT, 0)] == ["invalid_budget"]
+
+
+def test_invalid_budget_non_numeric_message_has_actual_value():
+    promo = ChangeProposal(kind="promo", sku="SKU-001", payload={"budget": "abc"},
+                           rationale="预算脏数据", evidence=["e"])
+    v = check_guardrails(promo, PRODUCT, 0)
+    assert "预算必须为数字" in v[0].message
+    assert "'abc'" in v[0].message  # 文案必须带实际值，不只给规则名
+
+
 # 阈值等号必须放行（>= / <= 语义），避免把边界价误判为违规。
 def test_boundaries_are_inclusive():
     p = PRODUCT.model_copy(update={"list_price": 100.0, "current_price": 100.0})
