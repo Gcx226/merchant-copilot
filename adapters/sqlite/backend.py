@@ -100,6 +100,21 @@ class SQLiteMerchantBackend:
             rows = self.conn.execute("SELECT * FROM changes ORDER BY created_at DESC").fetchall()
         return [self._change(r) for r in rows]
 
+    def recent_price_changes(self, sku: str, hours: int = 24) -> int:
+        """窗口内该 SKU 已生效的变更次数（防护栏频次校验用）。
+
+        audit_log.detail 由 json.dumps(..., ensure_ascii=False) 默认分隔符写入，
+        形如 {"sku": "SKU-001", ...}；created_at 与 Python isoformat 同格式，
+        因此在 Python 侧算 cutoff 后按字符串比较，不依赖 SQLite 的 datetime('now')。
+        """
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'applied'"
+            " AND detail LIKE ? AND created_at >= ?",
+            (f'%"sku": "{sku}"%', cutoff),
+        ).fetchone()
+        return row[0]
+
     @staticmethod
     def _change(row) -> StagedChange:
         proposal = ChangeProposal(
