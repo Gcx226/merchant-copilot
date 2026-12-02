@@ -17,5 +17,5 @@ def test_readme_covers_required_sections():
     assert "scripts/smoke.py" in text
     assert "MERCHANT_LLM_MODEL" in text
     # 护栏阈值以正文数字写死：改规则时文档会被同一处提醒（源头在 guardrails.py）
-    for threshold in ("7 折", "20%", "5000"):
+    for threshold in ("7 折", "20%", "≤ 5000 元"):
         assert threshold in text

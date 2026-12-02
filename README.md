@@ -18,6 +18,10 @@ cp .env.example .env                       # 填入 OPENAI_API_KEY / OPENAI_BASE
 `.env` 里的四个字段以仓库根的 `.env.example` 为准：
 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `MERCHANT_LLM_MODEL` / `MERCHANT_DB_PATH`。
 
+`MERCHANT_DB_PATH` 不设时回落到 `merchant.db`（相对进程 CWD，见 `api/deps.py` 的
+`DEFAULT_DB_PATH`）；`.env.example` 给的是 `data/merchant.db`，`data/` 目录不存在时
+由 `adapters/sqlite/db.py` 自动创建，不必手工 mkdir。
+
 POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` / `pip` 即可：
 `source .venv/bin/activate`，然后同一条 `python -m uvicorn ... --env-file .env`。
 
@@ -27,8 +31,8 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 .venv/Scripts/python scripts/smoke.py
 ```
 
-跑通会打印完整的事件流（`tool_call` → `change_proposal` → `turn_complete`）、审批后的当前价，
-最后一行是 `smoke ok`，退出码 0；断言失败则非零退出。
+跑通会打印完整的事件流（`tool_call` → `change_proposal` → `text_delta` → `turn_complete`）、
+审批后的当前价，最后一行是 `smoke ok`，退出码 0；断言失败则非零退出。
 
 测试：
 
@@ -38,7 +42,7 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 
 ### 切换模型
 
-`OPENAI_BASE_URL` + `MERCHANT_LLM_MODEL` 决定用哪家服务，代码不动——三者都讲 OpenAI 兼容协议：
+`OPENAI_BASE_URL` + `MERCHANT_LLM_MODEL` 决定用哪家服务，代码不动——这些服务都讲 OpenAI 兼容协议：
 
 | 服务 | `OPENAI_BASE_URL` | `MERCHANT_LLM_MODEL` |
 |---|---|---|
@@ -92,17 +96,39 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 ## Eval
 
 ```bash
-.venv/Scripts/python -m evals.runner    # 真实模型跑 evals/cases.yaml，需要真实凭据
 .venv/Scripts/python -m pytest tests/test_evals.py   # 脚本化替身，零 token
 ```
 
 `evals/cases.yaml` 是照着**确定性种子数据**写的（如 `SKU-012` 现货 48 件），用例里的
-`expect_facts` 断言的是种子数字——改种子就得同步改用例。`python -m evals.runner` 会真的
-调模型、消耗 token，必须先配好 `.env`；而 `pytest tests/test_evals.py` 用脚本化 LLM 校验
-指标执行器本身，是**零 token** 的自检。
+`expect_facts` 断言的是模型最终正文中的关键事实（种子数字或关键措辞，如「审批」）——
+改种子或改措辞就得同步改用例。
 
 指标：`tool_accuracy` / `proposal_accuracy` / `fact_hit_rate` / `avg_steps`。
 `expect_tools` 是子集判定（列出的工具都调到即可，多调不算错），`expect_facts` 是最终正文的子串匹配。
+`pytest tests/test_evals.py` 用脚本化 LLM 校验指标执行器本身，是**零 token** 的自检。
+
+### 跑真实模型
+
+`python -m evals.runner` 会真的调模型、消耗 token，跑之前必须把变量**导出到当前 shell**：
+它直接构造 `OpenAIChatClient()`（`core/merchant_agent/llm.py` 用 `os.getenv` 取值），而
+`python -m evals.runner` **不是 uvicorn，没有 `--env-file` 这个开关，也不读 `.env` 文件**——
+`.env` 只是上面那条 uvicorn 命令的原材料，对本命令无效。
+
+```bash
+# Git Bash / POSIX：把 .env 里的变量全导进当前 shell
+set -a; source .env; set +a
+.venv/Scripts/python -m evals.runner
+```
+
+```powershell
+# PowerShell：逐个赋值，只在本终端会话内有效
+$env:OPENAI_BASE_URL="https://api.deepseek.com"
+$env:OPENAI_API_KEY="sk-..."
+$env:MERCHANT_LLM_MODEL="deepseek-chat"
+.venv\Scripts\python -m evals.runner
+```
+
+`MERCHANT_DB_PATH` 不必导：eval 每条用例都用 `:memory:` 库，不落盘。
 
 ## 目录结构
 
@@ -114,12 +140,17 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 | `api/` | FastAPI 路由（对话 / 审批） |
 | `web/` | 单页审批后台 |
 | `evals/` | 用例与指标执行器 |
-| `scripts/smoke.py` | 离线冒烟：脚本化 LLM 跑「查询 → 提案 → 审批」闭环 |
+| `tests/` | pytest 套件：单元、API、eval、Web 页与 README 契约（`:memory:` 库 + 脚本化 LLM） |
+| `docs/` | 设计文档与实施计划 |
+| `scripts/smoke.py` | 离线冒烟：脚本化 LLM 跑「提案 → 审批」闭环 |
 
 ### 安装形态
 
 本项目按「**从仓库根目录跑源码**」交付：`pip install -e .` 这种可编辑安装即可，
 `skills/` 与 `web/` 都是相对包路径解析的（`api/deps.py` 的 `SKILLS_DIR`、
-`api/app.py` 的 `WEB_DIR`），并且**不在 wheel 的打包范围内**。因此把 wheel 装到别处后
-启动，静态挂载在装配阶段就会因目录缺失报错，`/` 打不开——要部署成品包，需要另行把
-`skills/` 与 `web/` 纳入数据文件，并改这两处路径解析。
+`api/app.py` 的 `WEB_DIR`），并且**不在 wheel 的打包范围内**。因此把 wheel 装到别处后启动，
+`create_app` 在装配阶段就会失败：它先构建系统提示词（`api/app.py:37` → `system_prompt()`），
+`build_system_prompt` 读不到 `skills/` 下的技能文件，直接抛 `FileNotFoundError("技能文件缺失 …")`，
+`api/app.py:51` 那个 `StaticFiles` 挂载根本走不到。若 `skills/` 在而 `web/` 缺失，才会轮到
+静态挂载报错、`/` 打不开。结论不变：要部署成品包，需要另行把 `skills/` 与 `web/` 纳入数据文件，
+并改这两处路径解析。
