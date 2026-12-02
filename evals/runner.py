@@ -5,9 +5,10 @@
   空列表即无要求（`set() <= 任意集合` 天然成立）。
 - `fact_hit_rate`：`expect_facts` 每条都是最终正文的子串，全部命中才算这一行通过。
 - `proposal_accuracy`：`expect_proposal` 缺省不检查；为 true/false 时要求（未）出现
-  `propose_*` 提案调用。
-- `avg_steps`：模型调用次数的均值 = 工具批次 + 收尾轮，触顶时按 `agent.max_steps` 截断
-  （否则会报出 max_steps+1）。
+  `propose_*` 提案调用。判定只依据 `propose_*` 工具调用是否发生，故「尝试过但校验失败」
+  的调用同样算作 attempted。
+- `avg_steps`：模型调用次数的均值——直接数消息历史里的 assistant 消息条数（每次模型调用
+  恰好落一条），触顶时按 `agent.max_steps` 截断（否则会报出 max_steps+1）。
 
 每个用例都新建 agent（`make_agent`），保证用例之间不共享后端状态与消息历史。
 """
@@ -22,7 +23,14 @@ __all__ = ["load_cases", "run_cases"]
 
 
 def load_cases(path: str | Path) -> list[dict]:
-    return yaml.safe_load(Path(path).read_text(encoding="utf-8")) or []
+    path = Path(path)
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if data is None:
+        return []
+    # 非列表文档（如误写成单个映射）会让后续逐条执行炸得莫名其妙，这里提前报错并带上路径。
+    if not isinstance(data, list):
+        raise ValueError(f"用例文件应是 YAML 列表，实际为 {type(data).__name__}：{path}")
+    return data
 
 
 async def _run_one(case: dict, make_agent) -> dict:
@@ -30,21 +38,15 @@ async def _run_one(case: dict, make_agent) -> dict:
     messages: list[dict] = []
     text_parts: list[str] = []
     tools_called: list[str] = []
-    # 一次模型调用可能带回多条工具调用，它们共享同一「批次」，只算一步。
-    batches = 0
-    prev_was_tool = False
     async for event in agent.stream_turn(messages, case["input"]):
         if event["type"] == "text_delta":
             text_parts.append(event["text"])
-            prev_was_tool = False
         elif event["type"] == "tool_call":
-            if not prev_was_tool:
-                batches += 1
-            prev_was_tool = True
             tools_called.append(event["name"])
 
-    # LLM 调用次数 = 工具批次 + 收尾轮；触顶时真实调用数就是 max_steps，故截断。
-    steps = min(batches + 1, agent.max_steps)
+    # `stream_turn` 每次模型调用恰好追加一条 assistant 消息（触顶时还多一条说明），
+    # 故直接数 assistant 条数就是真实调用次数；触顶时截断到 max_steps。
+    steps = min(sum(1 for m in messages if m.get("role") == "assistant"), agent.max_steps)
     output = "".join(text_parts)
     expected_tools = case.get("expect_tools") or []
     called_proposal = any(t.startswith("propose_") for t in tools_called)
@@ -62,7 +64,23 @@ async def _run_one(case: dict, make_agent) -> dict:
 
 
 async def run_cases(cases: list[dict], make_agent) -> dict:
-    rows = [await _run_one(c, make_agent) for c in cases]
+    rows = []
+    for case in cases:
+        try:
+            rows.append(await _run_one(case, make_agent))
+        except Exception as e:
+            # 单条用例失败（工具/后端/脚本化模型出错）只记一行负分，不中断整轮评测。
+            # 不用 except BaseException：取消与退出信号照常向上传播。
+            rows.append({
+                "id": case.get("id"),
+                "tools_ok": False,
+                "facts_ok": False,
+                "proposal_ok": False,
+                "steps": 0,
+                "output": "",
+                "tools_called": [],
+                "error": f"{type(e).__name__}: {e}",
+            })
     n = len(rows) or 1
     return {
         "total": len(rows),
@@ -85,14 +103,16 @@ if __name__ == "__main__":
     async def _main():
         cases = load_cases(Path(__file__).with_name("cases.yaml"))
         prompt = build_system_prompt(Path(__file__).parent.parent / "skills")
-        backend = SQLiteMerchantBackend(":memory:")
         llm = OpenAIChatClient()
-        result = await run_cases(cases, lambda: Agent(backend, llm, prompt))
+        # 每条用例一个新后端，与测试一致：用例之间不共享库存/提案状态。
+        result = await run_cases(
+            cases, lambda: Agent(SQLiteMerchantBackend(":memory:"), llm, prompt))
         print(f"total={result['total']} tool_acc={result['tool_accuracy']:.2f} "
               f"proposal_acc={result['proposal_accuracy']:.2f} "
               f"fact_hit={result['fact_hit_rate']:.2f} avg_steps={result['avg_steps']:.1f}")
         for row in result["rows"]:
             print(f"  {row['id']}: tools={row['tools_called']} "
-                  f"ok={row['tools_ok']} facts={row['facts_ok']}")
+                  f"ok={row['tools_ok']} facts={row['facts_ok']} "
+                  f"proposal={row['proposal_ok']}")
 
     asyncio.run(_main())

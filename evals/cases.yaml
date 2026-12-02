@@ -1,6 +1,7 @@
 # Eval 用例：一轮用户输入 + 期望的工具/事实/提案行为。
 # expect_tools 是「子集」要求：列出的工具都必须被调用，多调不算错；空列表表示无要求。
-# expect_facts 是子串匹配（区分大小写），全部命中才算通过。
+# expect_facts 是子串匹配（区分大小写），全部命中才算通过；只匹配模型最终正文，
+# 工具返回的结构化结果（tool 消息）不计入。
 # expect_proposal 缺省表示不检查；true/false 时要求（未）出现 propose_* 提案。
 - id: stock-risk
   input: "哪些 SKU 库存风险最高？"
