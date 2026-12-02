@@ -104,14 +104,17 @@ class Agent:
                     yield {"type": "tool_call", "name": call["name"],
                            "arguments": call["arguments"]}
                     result = self._run_tool(call)
-                    if "change_id" in result:
-                        yield {"type": "change_proposal", "change": result}
+                    # 先落历史再 yield 提案：提案意味着变更已在库里暂存成功，
+                    # 若调用方恰在 change_proposal 处取消，历史里必须是这份真实结果；
+                    # 补成 interrupted 反而会让模型下一轮以为没成功、重复暂存一份。
                     messages.append({
                         "role": "tool",
                         "tool_call_id": call["id"],
                         "content": _dumps(result),
                     })
                     answered.add(call["id"])
+                    if "change_id" in result:
+                        yield {"type": "change_proposal", "change": result}
             finally:
                 # 不用 except 捕获：GeneratorExit/取消照常向上传播，这里只补历史。
                 for call in tool_calls:

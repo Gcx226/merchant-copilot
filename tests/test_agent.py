@@ -266,3 +266,33 @@ async def test_non_json_native_tool_result_does_not_abort_turn():
     assert events[-1] == {"type": "turn_complete", "reason": "end_turn"}
     payload = _tool_replies(msgs)["t1"]
     assert payload["generated_at"] == "2026-01-02 03:04:05"
+
+
+# --- 追加：提案事件前先落工具回复（取消在 change_proposal 处不重复暂存） ---
+
+
+async def test_cancel_at_change_proposal_keeps_real_result_in_history():
+    """调用方恰在 change_proposal 事件处取消：变更此刻已暂存进库，
+    历史必须记真实 change_id 而不是 interrupted 占位——否则下一轮模型
+    会以为没成功，再暂存一份重复变更。"""
+    backend = SQLiteMerchantBackend(":memory:")
+    llm = ScriptedLLM([[{"tool_calls": [{"id": "t1", "name": "propose_price_change",
+                                        "arguments": {
+                                            "sku": "SKU-001", "new_price": 50.0,
+                                            "rationale": "库存高",
+                                            "evidence": ["on_hand=380"]}}]}]])
+    agent = Agent(backend, llm, "sys")
+    msgs = []
+    gen = agent.stream_turn(msgs, "降价")
+    async for event in gen:
+        if event["type"] == "change_proposal":
+            proposed = event["change"]
+            break
+    await gen.aclose()
+
+    reply = _tool_replies(msgs)["t1"]
+    assert reply == proposed  # 真实结果，不是 interrupted 占位
+    assert reply["change_id"]
+    assert "error" not in reply
+    # 取消不该引发重复暂存：库里恰好一条，且就是历史里那条
+    assert [c.id for c in backend.list_changes()] == [proposed["change_id"]]
