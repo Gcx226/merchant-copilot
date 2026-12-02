@@ -114,6 +114,16 @@ async def test_scripted_llm_records_received_messages():
     assert llm.received[0]["tools"] == TOOL_SCHEMAS
 
 
+async def test_scripted_llm_received_snapshot_is_deep_copied():
+    # 记录必须是快照：调用方事后原地改写 messages 里的 dict，历史不能被改写
+    llm = ScriptedLLM([[{"text": "ok"}]])
+    messages = [{"role": "user", "content": "hi"}]
+    [c async for c in llm.stream_chat(messages, TOOL_SCHEMAS)]
+    messages[0]["content"] = "被改写"
+    messages.append({"role": "assistant", "content": "后加"})
+    assert llm.received[0]["messages"] == [{"role": "user", "content": "hi"}]
+
+
 def test_scripted_llm_satisfies_llm_client_protocol():
     assert isinstance(ScriptedLLM([]), LLMClient)
     assert isinstance(OpenAIChatClient(api_key="sk-test"), LLMClient)
@@ -143,6 +153,17 @@ class FakeStream:
                 yield event
 
         return gen()
+
+
+class ClosingFakeStream(FakeStream):
+    """带 `close` 的假流：记录底层流是否被关闭。"""
+
+    def __init__(self, events: list) -> None:
+        super().__init__(events)
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
 
 
 class FakeCompletions:
@@ -201,6 +222,31 @@ async def test_openai_client_falls_back_to_empty_arguments_on_bad_json():
     ]))
     chunks = [c async for c in client.stream_chat([{"role": "user", "content": "hi"}], [])]
     assert chunks == [{"tool_calls": [{"id": "c1", "name": "get_stock", "arguments": {}}]}]
+
+
+async def test_openai_client_falls_back_to_empty_arguments_on_null_json():
+    # "null" 是合法 JSON 但解析成 None，不是 dict；工具层只接受对象参数
+    client = _client()
+    _wire(client, lambda n, k: FakeStream([
+        _delta(tool_calls=[_tool_call(0, id_="c1", name="get_stock", arguments="null")]),
+    ]))
+    chunks = [c async for c in client.stream_chat([{"role": "user", "content": "hi"}], [])]
+    assert chunks == [{"tool_calls": [{"id": "c1", "name": "get_stock", "arguments": {}}]}]
+
+
+async def test_openai_client_closes_stream_when_iteration_abandoned():
+    client = _client()
+    stream = ClosingFakeStream([_delta(content="一"), _delta(content="二")])
+    _wire(client, lambda n, k: stream)
+
+    chunks = client.stream_chat([{"role": "user", "content": "hi"}], [])
+    async for chunk in chunks:
+        assert chunk == {"text": "一"}
+        break
+    assert stream.closed is False  # break 不会自动关闭异步生成器
+    # aclose 把 GeneratorExit 送进实现里的 finally，从而释放底层流
+    await chunks.aclose()
+    assert stream.closed is True
 
 
 async def test_openai_client_passes_tools_and_omits_when_empty():

@@ -50,6 +50,10 @@ class OpenAIChatClient:
 
     底层 `AsyncOpenAI` 延迟到首次请求时构建：导入模块或装配依赖都不要求
     环境变量已就绪，测试可以在没有 `.env` 的情况下构造本对象。
+
+    重试与超时策略由本模块独占：底层 SDK 关闭自带重试（`max_retries=0`）并固定
+    `timeout=60.0`，因此 `with_retry` 的 3 次尝试是唯一的重试来源，实际尝试次数
+    不会因为「SDK 内部重试 × 上层重试」被叠加放大。
     """
 
     def __init__(self, model: str | None = None, api_key: str | None = None,
@@ -64,6 +68,10 @@ class OpenAIChatClient:
             self._client = AsyncOpenAI(
                 api_key=self._api_key or os.getenv("OPENAI_API_KEY"),
                 base_url=self._base_url or os.getenv("OPENAI_BASE_URL"),
+                # SDK 自带重试会和 with_retry 叠加（3 × 3 次），关掉它让重试策略只有一处；
+                # 显式超时替代 SDK 默认的 600s，避免一次挂起拖垮上层的三次退避预算。
+                max_retries=0,
+                timeout=60.0,
             )
         return self._client
 
@@ -75,26 +83,36 @@ class OpenAIChatClient:
             params["tools"] = tools
         stream = await with_retry(lambda: client.chat.completions.create(**params))
         acc: dict[int, dict] = {}
-        async for event in stream:
-            if not event.choices:
-                continue
-            delta = event.choices[0].delta
-            if delta.content:
-                yield {"text": delta.content}
-            for tc in delta.tool_calls or []:
-                slot = acc.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
-                if tc.id:
-                    slot["id"] = tc.id
-                if tc.function and tc.function.name:
-                    slot["name"] = tc.function.name
-                if tc.function and tc.function.arguments:
-                    slot["arguments"] += tc.function.arguments
+        try:
+            async for event in stream:
+                if not event.choices:
+                    continue
+                delta = event.choices[0].delta
+                if delta.content:
+                    yield {"text": delta.content}
+                for tc in delta.tool_calls or []:
+                    slot = acc.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                    if tc.id:
+                        slot["id"] = tc.id
+                    if tc.function and tc.function.name:
+                        slot["name"] = tc.function.name
+                    if tc.function and tc.function.arguments:
+                        slot["arguments"] += tc.function.arguments
+        finally:
+            # 调用方提前退出（break / 异常）时必须释放底层 HTTP 响应；
+            # 假流可能不带 close，故按能力探测而不是硬编码调用。
+            close = getattr(stream, "close", None)
+            if close is not None:
+                await close()
         if acc:
             calls = []
             for _, slot in sorted(acc.items()):
                 try:
                     args = json.loads(slot["arguments"] or "{}")
                 except json.JSONDecodeError:
+                    args = {}
+                # "null" / 列表 / 数字都是合法 JSON，但不是 dict；工具层只接受对象参数
+                if not isinstance(args, dict):
                     args = {}
                 calls.append({"id": slot["id"], "name": slot["name"], "arguments": args})
             yield {"tool_calls": calls}

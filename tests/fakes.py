@@ -5,6 +5,8 @@ chunk（文本或工具调用），并记录每次收到的 messages / tools，�
 「Agent 到底把什么交给了模型」。
 """
 
+import copy
+
 __all__ = ["ScriptedLLM"]
 
 
@@ -14,12 +16,12 @@ class ScriptedLLM:
     def __init__(self, turns: list[list[dict]]):
         self._turns = [list(turn) for turn in turns]
         self.calls = 0
-        # 记录每次请求的入参（messages 做浅拷贝，避免被后续轮次改写后追溯失真）
+        # 记录每次请求的入参（深拷贝，避免调用方后续原地改写 dict 后追溯失真）
         self.received: list[dict] = []
 
     async def stream_chat(self, messages, tools):
         self.calls += 1
-        self.received.append({"messages": list(messages), "tools": tools})
+        self.received.append(copy.deepcopy({"messages": list(messages), "tools": tools}))
         turn = self._turns.pop(0) if self._turns else []
         for chunk in turn:
             yield chunk
