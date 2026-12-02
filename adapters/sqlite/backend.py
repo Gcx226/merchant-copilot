@@ -1,9 +1,12 @@
-from datetime import date, timedelta
+import json
+import uuid
+from datetime import date, datetime, timedelta, timezone
 
 from adapters.sqlite.db import init_db
 from adapters.sqlite.seed import ensure_seeded
-from core.merchant_agent.types import (Product, SalesSummary, SalesTrend,
-                                      StockItem, TrendPoint)
+from core.merchant_agent.types import (ChangeProposal, Product, SalesSummary,
+                                      SalesTrend, StagedChange, StockItem,
+                                      TrendPoint)
 
 
 class SQLiteMerchantBackend:
@@ -65,3 +68,47 @@ class SQLiteMerchantBackend:
             (sku, self._cutoff(window_days)),
         ).fetchall()
         return SalesTrend(sku=sku, points=[self._trend_point(r) for r in rows])
+
+    # 写侧：只落 changes 表，绝不改动 products/stock
+    def stage_change(self, proposal: ChangeProposal) -> StagedChange:
+        if self.get_product(proposal.sku) is None:
+            raise LookupError(f"SKU 不存在: {proposal.sku}")
+        change_id = uuid.uuid4().hex[:12]
+        created = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT INTO changes (id, kind, sku, payload, rationale, evidence,"
+            " status, created_at, decided_at, decided_by, reject_reason)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (change_id, proposal.kind, proposal.sku,
+             json.dumps(proposal.payload, ensure_ascii=False), proposal.rationale,
+             json.dumps(proposal.evidence, ensure_ascii=False),
+             "pending", created, None, None, None),
+        )
+        self.conn.commit()
+        return StagedChange(id=change_id, proposal=proposal, status="pending", created_at=created)
+
+    def get_change(self, change_id: str) -> StagedChange | None:
+        row = self.conn.execute("SELECT * FROM changes WHERE id = ?", (change_id,)).fetchone()
+        return self._change(row) if row else None
+
+    def list_changes(self, status: str | None = None) -> list[StagedChange]:
+        if status:
+            rows = self.conn.execute(
+                "SELECT * FROM changes WHERE status = ? ORDER BY created_at DESC", (status,)
+            ).fetchall()
+        else:
+            rows = self.conn.execute("SELECT * FROM changes ORDER BY created_at DESC").fetchall()
+        return [self._change(r) for r in rows]
+
+    @staticmethod
+    def _change(row) -> StagedChange:
+        proposal = ChangeProposal(
+            kind=row["kind"], sku=row["sku"],
+            payload=json.loads(row["payload"]), rationale=row["rationale"],
+            evidence=json.loads(row["evidence"]),
+        )
+        return StagedChange(
+            id=row["id"], proposal=proposal, status=row["status"],
+            created_at=row["created_at"], decided_at=row["decided_at"],
+            decided_by=row["decided_by"], reject_reason=row["reject_reason"],
+        )
