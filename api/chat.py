@@ -16,9 +16,14 @@
    历史里就会出现重复的 tool_call_id（下一条请求直接被模型侧 400）。所以攒着
    每会话当前轮的生成器，下一次开跑前先显式 aclose 掉，把「补写」固定在修复之前。
 2. 历史修复（`_repair_history`）：在上面那步之后把仍缺的 tool 回复补齐。
-3. 并发保护（`state.busy`）：同会话只允许一轮在跑。不用锁、不打断旧轮，
-   只按「开始时间戳 + TTL」拒绝新请求；槽位在端点 finally 里清掉（best effort），
+3. 并发保护（`state.busy`）：同会话只允许一轮在跑。不用锁、不打断旧轮，只按
+   「开始时间戳 + TTL」拒绝新请求；槽位在端点 finally 里清掉（best effort），
    非运行路径（硬断开、进程内取消）由 TTL 兜底。
+
+槽位**不是全程持有的锁**，只是「这轮刚开始」的时间戳：查戳之后立刻打戳（两步之间
+没有 await），随后 `aclose` 旧轮那一步才是挂起点。旧轮若其实仍在跑（生成器正被
+别的任务驱动，`aclose` 抛 `RuntimeError`），就打过的新戳留在原地、把它的登记放回去
+并直接回 busy 帧——既不修复历史也不开第二轮，避免两条流同时往一份历史里追加。
 """
 
 import json
@@ -38,7 +43,7 @@ router = APIRouter()
 DONE_FRAME = "data: [DONE]\n\n"
 
 # 一次「一轮没跑完」的最长容忍时长（秒）：超过它就认为槽位是上次硬断开留下的死戳。
-# 只看时间戳、不加锁——端点里「查戳 → 打戳」之间没有 await，事件循环内天然原子。
+# 只看时间戳、不加锁——打戳紧跟在查戳之后，两步之间没有 await。
 BUSY_TTL_SECONDS = 120.0
 BUSY_MESSAGE = "该会话正在处理中，请等待本轮结束后再发消息"
 
@@ -123,24 +128,28 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
     state = request.app.state
     session_id = req.session_id or uuid.uuid4().hex
 
-    # 从查戳到这里没有任何 await：查戳与打戳在事件循环内是原子的，无需加锁。
+    # 查戳后立刻打戳：两步之间没有 await，不会给同会话的另一个请求留下可乘之机。
     if _busy(state.busy.get(session_id)):
         return _reject_busy()
+    started_at = state.busy[session_id] = time.monotonic()
 
     # 上一轮的生成器可能被硬断开留下（冻结在某个 yield 上）：先关掉它，让 Agent
     # 的 finally 把 interrupted 回复补完，再修复历史——顺序反过来就会补出重复回复。
+    # 注意这一步是挂起点，槽位必须先打好（见上）。
     stale = state.turns.pop(session_id, None)
     if stale is not None:
         try:
             await stale[1].aclose()
         except RuntimeError:
-            # 旧轮其实还在跑（只是 TTL 过期了）：不强行打断，交给它自己收尾
-            pass
+            # 旧轮其实还在跑（生成器正被别的任务驱动，只是 TTL 过期了）：不强行打断它。
+            # 把登记放回去，并且**不修复历史、不开第二轮**——否则两条流会同时写同一份
+            # 历史。刚打的戳留在原地，等 TTL 过期（与硬断开留下的死戳同一条兜底）。
+            state.turns[session_id] = stale
+            return _reject_busy()
 
     history = state.sessions.setdefault(session_id, [])
     # 上一轮可能被硬断开而没补写工具回复：开跑前把历史修成合法的 OpenAI 契约
     _repair_history(history)
-    started_at = state.busy[session_id] = time.monotonic()
 
     agent = Agent(state.backend, state.llm, state.system_prompt)
     gen = agent.stream_turn(history, req.message)

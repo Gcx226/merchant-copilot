@@ -377,6 +377,82 @@ async def test_normal_turn_clears_busy_slot():
     assert len(app.state.sessions["s"]) == 4
 
 
+class _RunningTurn:
+    """仍被别的任务驱动着的旧轮替身：`aclose()` 抛 RuntimeError。
+
+    async generator 对象不允许挂属性，没法直接替换它的 `aclose`，故用鸭子类型
+    替身模拟「生成器正在运行」——CPython 对这种情况正是抛 RuntimeError。
+    """
+
+    def __init__(self):
+        self.aclose_calls = 0
+
+    async def aclose(self):
+        self.aclose_calls += 1
+        raise RuntimeError("aclose(): asynchronous generator is already running")
+
+
+async def test_running_stale_turn_yields_busy_frame_and_leaves_history_alone():
+    """旧轮其实还在跑：不修历史、不开第二轮，直接回 busy 帧（并发保护的窄窗口）。"""
+    llm = ScriptedLLM([[{"text": "不该被调用"}]])
+    app, _ = make_app(llm)
+    stale = (time.monotonic() - (BUSY_TTL_SECONDS + 1), _RunningTurn())
+    app.state.turns["s"] = stale
+    app.state.sessions["s"] = [
+        {"role": "user", "content": "查库存"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "t1", "type": "function",
+             "function": {"name": "get_stock", "arguments": "{}"}}]},
+    ]
+    snapshot = copy.deepcopy(app.state.sessions["s"])
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/chat", json={"session_id": "s", "message": "继续"})
+
+    assert resp.status_code == 200
+    assert sse_lines(resp.text) == [
+        f'data: {json.dumps({"type": "error", "message": BUSY_MESSAGE}, ensure_ascii=False)}',
+        DONE,
+    ]
+    assert llm.calls == 0                            # 没有开第二轮，也没有去修历史
+    assert stale[1].aclose_calls == 1                # 只试过这一次，没有重试
+    assert app.state.sessions["s"] == snapshot       # 悬空历史原样保留（没补 interrupted）
+    assert app.state.turns["s"] is stale             # 登记放回去了，等它自己收尾
+    assert "s" in app.state.busy                     # 新戳留在原地，TTL 兜底
+
+
+async def test_stale_turn_is_closed_before_repair_so_placeholder_appears_once():
+    """旧轮在修复之前被 aclose：interrupted 占位由旧轮补一次，修复层不再补第二份。"""
+    llm = ScriptedLLM([
+        [{"tool_calls": [
+            {"id": "t1", "name": "get_stock", "arguments": {"skus": ["SKU-012"]}},
+            {"id": "t2", "name": "get_stock", "arguments": {"skus": ["SKU-013"]}},
+        ]}],
+        [{"text": "查完了"}],
+    ])
+    app, _ = make_app(llm)
+
+    # 第一轮只取到「session + 第一条 tool_call」就撒手：生成器冻结着、留在 state.turns
+    first = await chat_endpoint(ChatRequest(session_id="d", message="查库存"), make_request(app))
+    iterator = first.body_iterator
+    for _ in range(2):
+        await iterator.__anext__()
+    assert "d" in app.state.turns                    # 没 aclose：正是被遗弃的那一轮
+    assert [m["role"] for m in app.state.sessions["d"]] == ["user", "assistant"]
+
+    # 过一会儿回来了：TTL 已过，旧轮在修复之前先被 aclose，由它补写 interrupted
+    app.state.busy["d"] -= BUSY_TTL_SECONDS + 1
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/chat", json={"session_id": "d", "message": "继续"})
+    assert sse_events(resp.text)[-1] == {"type": "turn_complete", "reason": "end_turn"}
+
+    history = app.state.sessions["d"]
+    replies = [m for m in history if m["role"] == "tool"]
+    # 每个 tool_call_id 恰好一条回复：关闭旧轮补一次 + 修复层看到已补齐、不再补
+    assert [m["tool_call_id"] for m in replies] == ["t1", "t2"]
+    assert all(json.loads(m["content"])["error"] == "interrupted" for m in replies)
+
+
 async def test_create_app_wires_injected_dependencies():
     llm = ScriptedLLM([])
     backend = SQLiteMerchantBackend(":memory:")

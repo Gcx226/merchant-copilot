@@ -189,6 +189,23 @@ class SQLiteMerchantBackend:
             raise
         return self.get_change(change_id)
 
+    def record_guardrail_block(self, change_id: str, actor: str | None,
+                               violations: list[dict]) -> None:
+        """被护栏拦下的审批留痕：只写 audit_log，**不改** changes/products。
+
+        拦截不是「什么也没发生」：变更仍为 pending，但必须能回答「谁在什么时候
+        试图让一条违规提案生效、踩了哪几条规则」。因此复用 `_audit` 落一行
+        `guardrail_blocked`（sku/kind 取自变更行，violations 为结构化违规清单）。
+        `actor` 允许为空：留痕比身份更重要，别因为缺审批人而静默丢弃。
+        """
+        change = self.get_change(change_id)
+        if change is None:
+            raise ChangeNotFound(f"变更不存在: {change_id}")
+        self._audit(change_id, "guardrail_blocked", actor,
+                    {"sku": change.proposal.sku, "kind": change.proposal.kind,
+                     "violations": violations})
+        self.conn.commit()
+
     @staticmethod
     def _change(row) -> StagedChange:
         proposal = ChangeProposal(

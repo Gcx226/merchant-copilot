@@ -13,6 +13,12 @@
 改价，按旧状态放行等于让这条变更绕过护栏。
 
 审批人只从请求体 `approver` 取，绝不信任请求头/cookie。
+
+**三个 handler 都是 `async def`，不在里面 await 任何东西**：后端与 `/chat`
+共用同一条 SQLite 连接，而 `def`（同步）handler 会被 FastAPI 丢进线程池执行——
+那就变成多线程并发访问同一条连接（`check_same_thread=False` 只是关掉了检查，
+不是让它变安全）。写成 `async def` 让全部 SQLite 访问留在事件循环线程上，
+与 `/chat` 天然串行。handler 体内的同步调用都是纯内存/SQLite 局部操作，不阻塞。
 """
 
 from fastapi import APIRouter, HTTPException, Request
@@ -68,14 +74,14 @@ def _serialize(change) -> dict:
 
 
 @router.get("/changes")
-def list_changes(request: Request, status: str | None = None):
+async def list_changes(request: Request, status: str | None = None):
     """按状态筛选变更（不传则全部），按创建时间倒序。"""
     changes = request.app.state.backend.list_changes(status)
     return {"changes": [_serialize(c) for c in changes]}
 
 
 @router.post("/changes/{change_id}/approve")
-def approve(change_id: str, body: ApproveRequest, request: Request):
+async def approve(change_id: str, body: ApproveRequest, request: Request):
     backend = request.app.state.backend
     change = backend.get_change(change_id)
     if change is None:
@@ -91,10 +97,14 @@ def approve(change_id: str, body: ApproveRequest, request: Request):
     violations = check_guardrails(change.proposal, product,
                                   backend.recent_price_changes(change.proposal.sku, 24))
     if violations:
+        payload = [v.model_dump() for v in violations]
+        # 拦下也要留痕（spec §9：拒绝需写入 audit_log，不静默失败）：变更保持
+        # pending，但这次违规提案与违规清单必须可追溯，否则没人知道模型试过什么。
+        backend.record_guardrail_block(change_id, body.approver, payload)
         # 一次性返回全部违规，前端无须重试才能看全；此处绝不落 apply_change
         return JSONResponse(status_code=409, content={
             "result": "guardrail_rejected",
-            "violations": [v.model_dump() for v in violations]})
+            "violations": payload})
 
     try:
         applied = backend.apply_change(change_id, body.approver)
@@ -105,7 +115,7 @@ def approve(change_id: str, body: ApproveRequest, request: Request):
 
 
 @router.post("/changes/{change_id}/reject")
-def reject(change_id: str, body: RejectRequest, request: Request):
+async def reject(change_id: str, body: RejectRequest, request: Request):
     backend = request.app.state.backend
     try:
         change = backend.reject_change(change_id, body.approver, body.reason)
