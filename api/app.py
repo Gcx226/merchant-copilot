@@ -3,14 +3,26 @@
 生产启动：`uvicorn api.app:create_app --factory`
 ——刻意不在模块级建 app：那会在任何 `import api.app`（包括测试收集）时
 就按默认路径落一个 merchant.db 文件。
+
+静态后台页挂在 `/`（`web/index.html`，无构建步骤）。挂载放在最后：Starlette
+按注册顺序匹配，先注册的 API 路由（`/chat`、`/changes`、`/docs`…）先命中，
+静态挂载只兜住剩下的路径，不会把 API 吞掉。
 """
 
+from pathlib import Path
+
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from api import changes, chat
 from api.deps import default_backend, default_llm, system_prompt
 
-__all__ = ["create_app"]
+__all__ = ["WEB_DIR", "create_app"]
+
+# 仓库根的 web/：随源码分发，与 api/ 同级。目录缺失时 `StaticFiles` 在装配阶段
+# 就报错（而不是启动成功却静默 404）——打包成 wheel 若要带页面，需另行把 web/
+# 纳入数据文件；本期按「从源码跑」交付（见 README 的启动命令）。
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
 def create_app(backend=None, llm=None, *, prompt: str | None = None) -> FastAPI:
@@ -35,4 +47,6 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None) -> FastAPI:
     app.include_router(chat.router)
     # 审批路由单独挂载：它是唯一能触发生效的 HTTP 路径，与 /chat 的职责严格分离
     app.include_router(changes.router)
+    # 后台单页必须最后挂：挂 "/" 会兜住所有未匹配路径
+    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app
