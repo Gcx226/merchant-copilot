@@ -1,0 +1,155 @@
+import json
+
+import pytest
+
+from adapters.sqlite.backend import SQLiteMerchantBackend
+from core.merchant_agent.tools import TOOLS, TOOL_SCHEMAS, dispatch_tool
+
+EXPECTED_TOOLS = {"list_products", "get_stock", "sales_summary",
+                  "sales_trend", "propose_price_change", "propose_promo_campaign"}
+
+
+class SpyBackend(SQLiteMerchantBackend):
+    def apply_change(self, *a, **k):
+        raise AssertionError("工具不得触碰 apply_change")
+
+
+def test_registry_excludes_write_effect_tools():
+    assert "apply_change" not in TOOLS
+    assert set(TOOLS) == {"list_products", "get_stock", "sales_summary",
+                          "sales_trend", "propose_price_change", "propose_promo_campaign"}
+    assert len(TOOL_SCHEMAS) == 6
+
+
+def test_invalid_arguments_return_structured_error():
+    r = dispatch_tool("sales_summary", {"sku": "SKU-001", "window_days": -1}, SpyBackend(":memory:"))
+    assert r["error"] == "invalid_argument" and "window_days" in r["field"]
+
+
+def test_unknown_tool_lists_available():
+    r = dispatch_tool("drop_table", {}, SpyBackend(":memory:"))
+    assert r["error"] == "unknown_tool" and "list_products" in r["message"]
+
+
+def test_read_tool_returns_json_safe_data():
+    r = dispatch_tool("get_stock", {"skus": ["SKU-001"]}, SpyBackend(":memory:"))
+    assert r["items"][0]["sku"] == "SKU-001"
+
+
+def test_propose_price_change_stages_pending():
+    b = SpyBackend(":memory:")
+    r = dispatch_tool("propose_price_change", {
+        "sku": "SKU-001", "new_price": 0.9 * b.get_product("SKU-001").list_price,
+        "rationale": "库存高", "evidence": ["on_hand=380"]}, b)
+    assert r["status"] == "pending" and r["change_id"]
+    assert "待人工审批" in r["summary"]
+
+
+# --- 追加：护栏式契约（Task 4/5 遗留 minor + 错误码分层） ---
+
+def test_write_effect_methods_are_unreachable_through_registry():
+    """结构性隔离：任何「生效/驳回/读取变更」的通道都不得出现在工具层。"""
+    for name in ("apply_change", "reject_change", "stage_change", "get_change", "list_changes"):
+        assert name not in TOOLS
+        assert dispatch_tool(name, {}, SpyBackend(":memory:"))["error"] == "unknown_tool"
+
+
+def test_unknown_sku_on_get_stock_is_reported_as_missing():
+    r = dispatch_tool("get_stock", {"skus": ["SKU-001", "SKU-999"]}, SpyBackend(":memory:"))
+    assert [i["sku"] for i in r["items"]] == ["SKU-001"]
+    assert r["missing"] == ["SKU-999"]
+
+
+def test_get_stock_items_follow_requested_order():
+    r = dispatch_tool("get_stock", {"skus": ["SKU-003", "SKU-001", "SKU-002"]},
+                      SpyBackend(":memory:"))
+    assert [i["sku"] for i in r["items"]] == ["SKU-003", "SKU-001", "SKU-002"]
+
+
+def test_stock_payload_is_json_safe():
+    r = dispatch_tool("get_stock", {"skus": ["SKU-001"]}, SpyBackend(":memory:"))
+    assert isinstance(r["items"][0]["updated_at"], str)
+    json.dumps(r)
+
+
+def test_stage_change_unknown_sku_is_not_found_not_tool_failed():
+    r = dispatch_tool("propose_promo_campaign", {
+        "sku": "SKU-999", "budget": 500, "rationale": "清库存", "evidence": ["on_hand=12"]},
+        SpyBackend(":memory:"))
+    assert r["error"] == "not_found" and "SKU-999" in r["message"]
+
+
+def test_invalid_argument_message_carries_field_errors():
+    r = dispatch_tool("propose_price_change", {
+        "sku": "SKU-001", "new_price": -3, "rationale": "", "evidence": []},
+        SpyBackend(":memory:"))
+    assert r["error"] == "invalid_argument"
+    assert r["field"] in {"new_price", "rationale", "evidence"}
+    assert "参数校验失败" in r["message"]
+    assert "new_price" in r["message"] or "rationale" in r["message"]
+
+
+def test_window_days_upper_bound_never_reaches_backend():
+    class Exploding(SQLiteMerchantBackend):
+        def sales_summary(self, *a, **k):
+            raise AssertionError("越界参数不得抵达 backend")
+
+    r = dispatch_tool("sales_summary", {"sku": "SKU-001", "window_days": 91}, Exploding(":memory:"))
+    assert r["error"] == "invalid_argument" and r["field"] == "window_days"
+
+
+def test_missing_required_argument_is_invalid_argument():
+    r = dispatch_tool("sales_summary", {}, SpyBackend(":memory:"))
+    assert r["error"] == "invalid_argument" and r["field"] == "sku"
+
+
+def test_tool_schemas_are_json_serializable_and_match_registry():
+    assert {s["function"]["name"] for s in TOOL_SCHEMAS} == set(TOOLS)
+    for schema in TOOL_SCHEMAS:
+        assert schema["type"] == "function"
+        assert schema["function"]["description"]
+        assert schema["function"]["parameters"]["type"] == "object"
+        json.dumps(schema, ensure_ascii=False)
+
+
+def test_list_products_tool_passes_query_and_limit():
+    r = dispatch_tool("list_products", {"query": "SKU-01", "limit": 3}, SpyBackend(":memory:"))
+    assert len(r["items"]) == 3
+    assert all("SKU-01" in p["sku"] for p in r["items"])
+
+
+def test_sales_trend_tool_returns_points():
+    r = dispatch_tool("sales_trend", {"sku": "SKU-001", "window_days": 7},
+                      SpyBackend(":memory:"))
+    assert r["trend"]["sku"] == "SKU-001"
+    assert len(r["trend"]["points"]) == 7
+
+
+def test_backend_failure_becomes_tool_failed():
+    class Boom(SQLiteMerchantBackend):
+        def list_products(self, *a, **k):
+            raise RuntimeError("db down")
+
+    r = dispatch_tool("list_products", {}, Boom(":memory:"))
+    assert r["error"] == "tool_failed" and "db down" in r["message"]
+
+
+def test_promo_tool_stages_pending_without_touching_prices():
+    b = SpyBackend(":memory:")
+    before = b.get_product("SKU-001").current_price
+    r = dispatch_tool("propose_promo_campaign", {
+        "sku": "SKU-001", "budget": 800, "duration_days": 5,
+        "rationale": "旺季冲量", "evidence": ["units=120"]}, b)
+    assert r["status"] == "pending" and r["change_id"]
+    assert "待人工审批" in r["summary"]
+    assert b.get_product("SKU-001").current_price == before
+
+
+def test_read_only_tools_never_mutate_products():
+    b = SpyBackend(":memory:")
+    before = b.get_product("SKU-001").model_dump()
+    for name, args in [("list_products", {}), ("get_stock", {"skus": ["SKU-001"]}),
+                       ("sales_summary", {"sku": "SKU-001"}),
+                       ("sales_trend", {"sku": "SKU-001"})]:
+        assert "error" not in dispatch_tool(name, args, b)
+    assert b.get_product("SKU-001").model_dump() == before
