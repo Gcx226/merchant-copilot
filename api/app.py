@@ -7,7 +7,7 @@
 
 from fastapi import FastAPI
 
-from api import chat
+from api import changes, chat
 from api.deps import default_backend, default_llm, system_prompt
 
 __all__ = ["create_app"]
@@ -29,4 +29,6 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None) -> FastAPI:
     # 生成器：同会话并发靠「时间戳 + TTL」判定，端点 finally 里清槽，过期即视为空闲
     app.state.busy = {}
     app.include_router(chat.router)
+    # 审批路由单独挂载：它是唯一能触发生效的 HTTP 路径，与 /chat 的职责严格分离
+    app.include_router(changes.router)
     return app
