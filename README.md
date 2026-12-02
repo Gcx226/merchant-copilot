@@ -115,9 +115,10 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 `.env` 只是上面那条 uvicorn 命令的原材料，对本命令无效。
 
 ```bash
-# Git Bash / POSIX：把 .env 里的变量全导进当前 shell
+# Git Bash（Windows）：把 .env 里的变量全导进当前 shell
 set -a; source .env; set +a
 .venv/Scripts/python -m evals.runner
+# macOS / Linux：venv 路径改为 .venv/bin/python
 ```
 
 ```powershell
@@ -148,9 +149,11 @@ $env:MERCHANT_LLM_MODEL="deepseek-chat"
 
 本项目按「**从仓库根目录跑源码**」交付：`pip install -e .` 这种可编辑安装即可，
 `skills/` 与 `web/` 都是相对包路径解析的（`api/deps.py` 的 `SKILLS_DIR`、
-`api/app.py` 的 `WEB_DIR`），并且**不在 wheel 的打包范围内**。因此把 wheel 装到别处后启动，
-`create_app` 在装配阶段就会失败：它先构建系统提示词（`api/app.py:37` → `system_prompt()`），
-`build_system_prompt` 读不到 `skills/` 下的技能文件，直接抛 `FileNotFoundError("技能文件缺失 …")`，
-`api/app.py:51` 那个 `StaticFiles` 挂载根本走不到。若 `skills/` 在而 `web/` 缺失，才会轮到
-静态挂载报错、`/` 打不开。结论不变：要部署成品包，需要另行把 `skills/` 与 `web/` 纳入数据文件，
-并改这两处路径解析。
+`api/app.py` 的 `WEB_DIR`），并且**不在 wheel 的打包范围内**；同样不在包内的还有
+`adapters/sqlite/schema.sql`。因此把 wheel 装到别处后启动，`create_app` 在装配阶段就会失败：
+`api/app.py:35` 的 `default_backend()` 先读 `schema.sql`，缺文件直接抛 `FileNotFoundError`；
+即便补上 schema，下一步构建系统提示词（`api/app.py:37` → `system_prompt()`）也会因 `skills/`
+缺失抛 `FileNotFoundError("技能文件缺失 …")`，`api/app.py:51` 那个 `StaticFiles` 挂载根本走不到。
+若 `schema.sql` 与 `skills/` 都在而 `web/` 缺失，才会轮到静态挂载报错、`/` 打不开。
+结论不变：要部署成品包，需要把 `skills/`、`web/` 与 `adapters/sqlite/schema.sql` 一并纳入数据文件，
+并确认这几处路径解析。
