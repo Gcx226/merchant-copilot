@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 from adapters.sqlite.backend import SQLiteMerchantBackend
 from core.merchant_agent.agent import Agent
@@ -156,3 +157,112 @@ async def test_events_are_json_serializable():
     events = await collect(agent, [], "降价")
     for event in events:
         json.dumps(event, ensure_ascii=False)
+
+
+# --- 追加：评审发现（中断安全 / 结果序列化兜底 / 触顶历史自描述） ---
+
+
+def _announced_ids(messages):
+    """历史里所有 assistant(tool_calls) 宣布过的 call id。"""
+    return [c["id"] for m in messages if m.get("tool_calls") for c in m["tool_calls"]]
+
+
+def _tool_replies(messages):
+    return {m["tool_call_id"]: json.loads(m["content"])
+            for m in messages if m["role"] == "tool"}
+
+
+async def test_aclose_mid_turn_backfills_missing_tool_replies():
+    """调用方在第二个 tool_call 事件处 aclose()：已完成的保留真实结果，
+    没来得及回灌的必须补一条 interrupted 占位，历史绝不能留下悬空的 assistant(tool_calls)。"""
+    llm = ScriptedLLM([[{"tool_calls": [
+        {"id": "t1", "name": "list_products", "arguments": {}},
+        {"id": "t2", "name": "get_stock", "arguments": {"skus": ["SKU-012"]}},
+    ]}]])
+    agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys")
+    msgs = []
+    gen = agent.stream_turn(msgs, "中断")
+    seen = 0
+    async for event in gen:
+        if event["type"] == "tool_call":
+            seen += 1
+            if seen == 2:  # t1 已执行完并回灌，t2 刚宣告、结果还没写
+                break
+    await gen.aclose()
+
+    assert seen == 2
+    announced = _announced_ids(msgs)
+    assert announced == ["t1", "t2"]
+    replies = _tool_replies(msgs)
+    assert set(replies) == set(announced)  # 每个 id 都有配对回复
+    assert replies["t2"] == {"error": "interrupted",
+                             "message": "本轮被中断，工具结果缺失"}
+    assert replies["t1"]["items"]  # 已完成的那条没被占位覆盖
+
+
+async def test_three_tool_calls_in_one_turn_consume_one_step():
+    """同一轮三条工具调用只算一步 max_steps：两步预算足够跑完并得出正文。"""
+    llm = ScriptedLLM([
+        [{"tool_calls": [
+            {"id": "t1", "name": "get_stock", "arguments": {"skus": ["SKU-012"]}},
+            {"id": "t2", "name": "list_products", "arguments": {}},
+            {"id": "t3", "name": "sales_summary", "arguments": {"sku": "SKU-001"}},
+        ]}],
+        [{"text": "完成"}],
+    ])
+    agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys", max_steps=2)
+    msgs = []
+    events = await collect(agent, msgs, "多工具")
+    assert llm.calls == 2
+    assert events[-1] == {"type": "turn_complete", "reason": "end_turn"}
+    assert len([m for m in msgs if m.get("tool_calls")]) == 1
+    assert msgs[-1] == {"role": "assistant", "content": "完成"}
+
+
+async def test_max_steps_leaves_assistant_notice_in_history():
+    """触顶时历史要以 assistant 说明收尾，而不是停在悬空的 tool 消息上。"""
+    loop = [[{"tool_calls": [{"id": "t", "name": "list_products", "arguments": {}}]}]]
+    llm = ScriptedLLM(loop * 5)
+    agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys", max_steps=2)
+    msgs = []
+    await collect(agent, msgs, "loop")
+
+    last = msgs[-1]
+    assert last["role"] == "assistant"
+    assert "tool_calls" not in last
+    assert "最大步数" in last["content"] and str(agent.max_steps) in last["content"]
+    # 配对不变式同样成立：announced id 与 tool 回复一一对应
+    assert set(_tool_replies(msgs)) == set(_announced_ids(msgs))
+
+
+async def test_normal_tool_turn_has_no_error_event():
+    """正常工具轮不该出现 error：error 只属于触顶等流程性提示。"""
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "get_stock", "arguments": {"skus": ["SKU-012"]}}]}],
+        [{"text": "SKU-012 现货 48 件"}],
+    ])
+    agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys")
+    events = await collect(agent, [], "库存")
+    types = [e["type"] for e in events]
+    assert "error" not in types
+    assert types[-1] == "turn_complete"
+    assert events[-1] == {"type": "turn_complete", "reason": "end_turn"}
+
+
+async def test_non_json_native_tool_result_does_not_abort_turn():
+    """工具返回 datetime 这类非 JSON 原生值：序列化兜底为 str，整轮照常收尾。"""
+
+    class WeirdResultAgent(Agent):
+        def _run_tool(self, call):
+            return {"items": [], "generated_at": datetime(2026, 1, 2, 3, 4, 5)}
+
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "list_products", "arguments": {}}]}],
+        [{"text": "ok"}],
+    ])
+    agent = WeirdResultAgent(SQLiteMerchantBackend(":memory:"), llm, "sys")
+    msgs = []
+    events = await collect(agent, msgs, "x")
+    assert events[-1] == {"type": "turn_complete", "reason": "end_turn"}
+    payload = _tool_replies(msgs)["t1"]
+    assert payload["generated_at"] == "2026-01-02 03:04:05"

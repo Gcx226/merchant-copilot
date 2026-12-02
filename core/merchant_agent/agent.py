@@ -14,6 +14,12 @@
 
 工具失败不抛异常：`dispatch_tool` 的结构化错误 dict 就是回灌给模型的内容，
 只有 `max_steps` 次模型调用都还在要工具时才收尾，并显式告知「已触顶」。
+
+历史的三条硬约束（一旦违反，下一轮请求就是不合法的 OpenAI 历史）：
+- assistant(tool_calls) 之后必须逐条配对 `role:"tool"`：调用方中途 `aclose()`
+  会打断逐条回灌，故用 `answered` 集合 + `finally` 补齐 `interrupted` 占位回复；
+- 工具结果一律经 `_dumps`（`default=str`）序列化，非 JSON 原生值不会拖垮整轮；
+- 触顶时先落一条 assistant 说明再收尾，历史不会停在悬空的 tool 消息上。
 """
 
 import json
@@ -24,6 +30,15 @@ from .llm import LLMClient
 from .tools import TOOL_SCHEMAS, dispatch_tool
 
 __all__ = ["Agent"]
+
+# 中断时补写的 tool 回复：措辞固定，便于调用方与前端识别「结果缺失」而非工具报错
+_INTERRUPTED_TOOL_CONTENT = {"error": "interrupted",
+                             "message": "本轮被中断，工具结果缺失"}
+
+
+def _dumps(payload) -> str:
+    """历史里所有 JSON 字符串的统一出口：`default=str` 兜底非原生值（如 datetime）。"""
+    return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 class Agent:
@@ -75,25 +90,43 @@ class Agent:
                 "tool_calls": [
                     {"id": call["id"], "type": "function",
                      "function": {"name": call["name"],
-                                  "arguments": json.dumps(call["arguments"],
-                                                          ensure_ascii=False)}}
+                                  "arguments": _dumps(call["arguments"])}}
                     for call in tool_calls
                 ],
             })
 
-            for call in tool_calls:
-                yield {"type": "tool_call", "name": call["name"],
-                       "arguments": call["arguments"]}
-                result = self._run_tool(call)
-                if "change_id" in result:
-                    yield {"type": "change_proposal", "change": result}
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call["id"],
-                    "content": json.dumps(result, ensure_ascii=False),
-                })
+            # 已回灌过 tool 回复的 call id。assistant(tool_calls) 一旦落历史，
+            # 每个 id 都必须有配对回复，否则下一轮请求根本不合法——所以哪怕
+            # 调用方在 yield 点 aclose()/取消，也要在 finally 里补齐。
+            answered: set[str] = set()
+            try:
+                for call in tool_calls:
+                    yield {"type": "tool_call", "name": call["name"],
+                           "arguments": call["arguments"]}
+                    result = self._run_tool(call)
+                    if "change_id" in result:
+                        yield {"type": "change_proposal", "change": result}
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": _dumps(result),
+                    })
+                    answered.add(call["id"])
+            finally:
+                # 不用 except 捕获：GeneratorExit/取消照常向上传播，这里只补历史。
+                for call in tool_calls:
+                    if call["id"] in answered:
+                        continue
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": _dumps(_INTERRUPTED_TOOL_CONTENT),
+                    })
 
-        # 触顶：不静默丢轮，先给流程性提示，再以 max_steps 收尾。
+        # 触顶：先落一条 assistant 说明，历史不挂在悬空的 tool 消息上；
+        # 再给流程性提示事件，最后以 max_steps 收尾。
+        notice = f"已达到最大步数（{self.max_steps}），本轮到此结束。"
+        messages.append({"role": "assistant", "content": notice})
         yield {"type": "error",
                "message": f"已达到最大步数（{self.max_steps}），本轮在此收尾；"
                           f"结论可能不完整，建议缩小问题范围或拆分后再问。"}
