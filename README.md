@@ -37,7 +37,7 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 测试：
 
 ```bash
-.venv/Scripts/python -m pytest            # 197 passed
+.venv/Scripts/python -m pytest            # 200 passed
 ```
 
 ### 切换模型
@@ -92,6 +92,8 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 - **每个决策都留痕**：`applied` / `rejected` / `guardrail_blocked` 三种动作全部写入 `audit_log`
   （操作人、时间、前后值或结构化违规清单）。被拦下也留痕：拦不住就不放行，但必须能回答
   「谁在什么时候试图让哪条违规提案生效」。
+- **审批接口不鉴权，这是设计取舍**：本地演示形态（spec §1 的非目标），`approver` 只是请求体里
+  自己声明的名字，不是经过认证的身份。因此 uvicorn 只绑 `127.0.0.1`，不要把端口直接暴露到公网。
 
 ## Eval
 

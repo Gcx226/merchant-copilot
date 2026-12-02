@@ -234,6 +234,33 @@ async def test_openai_client_falls_back_to_empty_arguments_on_null_json():
     assert chunks == [{"tool_calls": [{"id": "c1", "name": "get_stock", "arguments": {}}]}]
 
 
+async def test_openai_client_falls_back_to_empty_arguments_on_unparsable_values():
+    # 非法 JSON 之外还有两类「参数没法解析」：超长整数字面量（ValueError）与极深
+    # 嵌套（RecursionError）。它们同样只能让单次调用的参数降级，绝不能中止整轮。
+    for bad in ("9" * 5000, "[" * 2000):
+        client = _client()
+        _wire(client, lambda n, k: FakeStream([
+            _delta(tool_calls=[_tool_call(0, id_="c1", name="get_stock", arguments=bad)]),
+        ]))
+        chunks = [c async for c in client.stream_chat([{"role": "user", "content": "hi"}], [])]
+        assert chunks == [{"tool_calls": [{"id": "c1", "name": "get_stock", "arguments": {}}]}]
+
+
+async def test_openai_client_synthesizes_missing_tool_call_ids():
+    # 部分兼容服务不下发 id：合成 id 必须非空且互不相同，否则严格端点会拒绝
+    # 重复 id，历史修复也无法按 id 配对 tool 回复。
+    client = _client()
+    _wire(client, lambda n, k: FakeStream([
+        _delta(tool_calls=[_tool_call(0, name="get_stock", arguments="{}")]),
+        _delta(tool_calls=[_tool_call(1, name="list_products", arguments="{}")]),
+    ]))
+    chunks = [c async for c in client.stream_chat([{"role": "user", "content": "hi"}], [])]
+    calls = chunks[0]["tool_calls"]
+    ids = [call["id"] for call in calls]
+    assert all(ids), f"合成的 id 不能为空: {ids}"
+    assert len(set(ids)) == 2, f"合成的 id 必须互不相同: {ids}"
+
+
 async def test_openai_client_closes_stream_when_iteration_abandoned():
     client = _client()
     stream = ClosingFakeStream([_delta(content="一"), _delta(content="二")])

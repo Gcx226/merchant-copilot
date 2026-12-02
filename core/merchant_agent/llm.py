@@ -106,13 +106,19 @@ class OpenAIChatClient:
                 await close()
         if acc:
             calls = []
-            for _, slot in sorted(acc.items()):
+            for i, (_, slot) in enumerate(sorted(acc.items())):
                 try:
                     args = json.loads(slot["arguments"] or "{}")
-                except json.JSONDecodeError:
+                # 参数字符串哪怕不是合法 JSON 也只是这一个调用的参数降级为空对象：
+                # 超长整数字面量抛 ValueError、极深嵌套抛 RecursionError，都会让整轮
+                # 报废。JSONDecodeError 本就是 ValueError 子类，旧分支一并被覆盖。
+                except (ValueError, RecursionError):
                     args = {}
                 # "null" / 列表 / 数字都是合法 JSON，但不是 dict；工具层只接受对象参数
                 if not isinstance(args, dict):
                     args = {}
-                calls.append({"id": slot["id"], "name": slot["name"], "arguments": args})
+                # 部分兼容服务不下发 id：空的重复 id 会让严格端点在 assistant 消息与
+                # tool 回复上判重失败，也让历史修复无法按 id 配对，故补一个稳定的合成 id。
+                calls.append({"id": slot["id"] or f"call_{i}", "name": slot["name"],
+                              "arguments": args})
             yield {"tool_calls": calls}

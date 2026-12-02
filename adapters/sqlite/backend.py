@@ -139,6 +139,10 @@ class SQLiteMerchantBackend:
     def apply_change(self, change_id: str, approver: str) -> AppliedChange:
         """把 pending 变更置为 applied：价格类改商品价，活动类只落决策与审计。
 
+        活动类不改商品表，因此 before/after 相同——审计与响应都不许声称发生了
+        商品状态变更（那会是纯属虚构的前后值）。促销内容单独记在审计的
+        `campaign` 键下，供事后核对批的是什么活动。
+
         护栏由审批 API 在调用前评估（本方法不再复核）。商品更新、状态更新与
         审计写入在同一事务内提交，任一步失败即整体回滚。
         """
@@ -151,8 +155,11 @@ class SQLiteMerchantBackend:
         after = dict(before)
         if change.proposal.kind == "price":
             after["current_price"] = float(change.proposal.payload["new_price"])
-        elif change.proposal.kind == "promo":
-            after["status"] = "on_sale"  # 活动生效仅记录决策，不改动商品表
+
+        detail = {"sku": product.sku, "kind": change.proposal.kind,
+                  "before": before, "after": after}
+        if change.proposal.kind == "promo":
+            detail["campaign"] = change.proposal.payload
 
         now = datetime.now(timezone.utc).isoformat()
         try:
@@ -162,9 +169,7 @@ class SQLiteMerchantBackend:
             self.conn.execute(
                 "UPDATE changes SET status='applied', decided_at=?, decided_by=? WHERE id=?",
                 (now, approver, change_id))
-            self._audit(change_id, "applied", approver,
-                        {"sku": product.sku, "kind": change.proposal.kind,
-                         "before": before, "after": after})
+            self._audit(change_id, "applied", approver, detail)
             self.conn.commit()
         except Exception:
             self.conn.rollback()

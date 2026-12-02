@@ -29,6 +29,7 @@
 import json
 import time
 import uuid
+from collections import Counter
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -77,6 +78,9 @@ def _repair_history(history: list[dict]) -> None:
     是否每个 id 都有 `tool_call_id` 相同的回复；缺的按调用顺序补在本轮最后一条
     消息之后（若本轮已不在列表尾部，就插在中间——追加到列表末尾会把 tool 回复
     排到后续轮次之后，那本身就是非法历史）。补写内容与 Agent 的中断占位一致。
+
+    id 按**出现次数**配对：同一 id 出现两次调用只回了一条，仍有一次是悬空的，
+    用集合去重会把后者误判成已回复、把非法历史留到下一轮。
     """
     i = 0
     while i < len(history):
@@ -88,15 +92,20 @@ def _repair_history(history: list[dict]) -> None:
 
         ids = [call.get("id") for call in calls if call.get("id") is not None]
         # 本轮的收尾位置：紧跟其后的那一段 tool 消息（不跨过任何其它角色的消息）
-        replied: set[str] = set()
+        replied: Counter = Counter()
         end = i + 1
         while end < len(history) and history[end].get("role") == "tool":
             tool_call_id = history[end].get("tool_call_id")
             if tool_call_id in ids:
-                replied.add(tool_call_id)
+                replied[tool_call_id] += 1
             end += 1
 
-        missing = [call_id for call_id in ids if call_id not in replied]
+        missing: list[str] = []
+        seen: Counter = Counter()
+        for call_id in ids:
+            seen[call_id] += 1
+            if seen[call_id] > replied[call_id]:
+                missing.append(call_id)
         if missing:
             content = json.dumps(_INTERRUPTED_TOOL_CONTENT, ensure_ascii=False)
             history[end:end] = [

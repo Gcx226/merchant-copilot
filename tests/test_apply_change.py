@@ -159,9 +159,13 @@ def test_promo_apply_decides_without_mutating_catalogue():
     product = b.get_product("SKU-002")
     assert product.current_price == p.current_price and product.status == p.status
     assert applied.before == {"current_price": p.current_price, "status": p.status}
-    assert applied.after["status"] == "on_sale"
+    # 活动生效只落决策、不改商品表：前后值必须相同，不许声称状态已变成 on_sale
+    assert applied.after == applied.before
     detail = json.loads(b.conn.execute(
         "SELECT detail FROM audit_log WHERE action='applied'").fetchone()["detail"])
     assert detail["kind"] == "promo" and detail["sku"] == "SKU-002"
+    assert detail["before"] == detail["after"]
+    # 批的是什么活动记在独立键下，供事后核对
+    assert detail["campaign"] == {"discount_pct": 15}
     # promo 生效不占用价格频次配额
     assert b.recent_price_changes("SKU-002") == 0

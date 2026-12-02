@@ -187,8 +187,9 @@ def test_skills_are_not_stubs(name):
 
 
 def test_prompt_is_compact():
-    # spec §8：三个技能全文注入合计 < 3000 tokens，中文按 ~1 token/字 粗估
-    assert len(build_system_prompt(SKILLS)) < 12000
+    # 实测 5208 字符（三个技能合计 4057），上限 6000 即约 15% 裕量；超出说明技能膨胀，
+    # 该回头砍技能而不是抬高这个数字（spec §8 的 3000 token 预算按字符数做代理指标）。
+    assert len(build_system_prompt(SKILLS)) < 6000
 
 
 def test_default_skills_dir_is_module_relative(tmp_path, monkeypatch):

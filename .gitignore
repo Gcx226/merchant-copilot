@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 .env
 data/
+# MERCHANT_DB_PATH 未设置时的回落路径（见 api/deps.py 的 DEFAULT_DB_PATH，相对进程 CWD）
+merchant.db
 .pytest_cache/
 *.egg-info/
 build/

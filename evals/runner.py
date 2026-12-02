@@ -95,6 +95,7 @@ async def run_cases(cases: list[dict], make_agent) -> dict:
 if __name__ == "__main__":
     # 手动跑真实模型（需要 API key，会产生 token 成本），测试不会走到这里。
     import asyncio
+    import sys
 
     from adapters.sqlite.backend import SQLiteMerchantBackend
     from core.merchant_agent.llm import OpenAIChatClient
@@ -111,8 +112,17 @@ if __name__ == "__main__":
               f"proposal_acc={result['proposal_accuracy']:.2f} "
               f"fact_hit={result['fact_hit_rate']:.2f} avg_steps={result['avg_steps']:.1f}")
         for row in result["rows"]:
+            # 失败行也要露出原因：只打 ok=False 会把「没执行」伪装成「答错了」
+            error = row.get("error")
             print(f"  {row['id']}: tools={row['tools_called']} "
                   f"ok={row['tools_ok']} facts={row['facts_ok']} "
-                  f"proposal={row['proposal_ok']}")
+                  f"proposal={row['proposal_ok']}"
+                  + (f" error={error}" if error else ""))
+        # 每行都带 error 说明一条都没跑起来（通常是没把凭据导出到当前 shell，
+        # 构造客户端时即失败）。这种「全灭」必须非零退出，否则空跑会被当成通过。
+        if result["rows"] and all("error" in row for row in result["rows"]):
+            print("所有用例都未能执行：多为缺少 API 凭据"
+                  "（OPENAI_API_KEY / OPENAI_BASE_URL 未导出到当前 shell）")
+            sys.exit(1)
 
     asyncio.run(_main())

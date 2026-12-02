@@ -328,6 +328,34 @@ def test_repair_history_fills_gaps_in_place_idempotently():
     assert history == snapshot
 
 
+def test_repair_history_pairs_duplicate_ids_by_occurrence():
+    """同 id 的两次调用只回了一条：仍有一次是悬空的，集合去重会把它漏掉。"""
+    history = [
+        {"role": "user", "content": "第一问"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "dup", "type": "function",
+             "function": {"name": "get_stock", "arguments": "{\"skus\": [\"SKU-001\"]}"}},
+            {"id": "dup", "type": "function",
+             "function": {"name": "get_stock", "arguments": "{\"skus\": [\"SKU-002\"]}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "dup", "content": "{\"ok\": true}"},
+        {"role": "user", "content": "第二问"},
+    ]
+
+    _repair_history(history)
+
+    # 只补第二条：位置仍在本轮 tool 块内、第二条 user 之前
+    assert [m["role"] for m in history] == ["user", "assistant", "tool", "tool", "user"]
+    assert [m.get("tool_call_id") for m in history[2:4]] == ["dup", "dup"]
+    assert json.loads(history[2]["content"]) == {"ok": True}  # 已有的真实回复不被覆盖
+    assert json.loads(history[3]["content"]) == {
+        "error": "interrupted", "message": "本轮被中断，工具结果缺失"}
+
+    snapshot = copy.deepcopy(history)
+    _repair_history(history)  # 幂等：两条调用都已配对，不再补第三份
+    assert history == snapshot
+
+
 async def test_busy_session_rejects_second_turn_with_error_then_done():
     """同会话并发：槽位是新鲜的（< TTL）就拒掉新请求，不打断、不排队、不调用模型。"""
     llm = ScriptedLLM([[{"text": "不该被调用"}]])
