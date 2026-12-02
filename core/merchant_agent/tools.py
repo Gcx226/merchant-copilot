@@ -6,13 +6,14 @@
 都以结构化错误 dict 返回给模型，绝不向外抛异常打断整轮对话。
 """
 
+import json
 from dataclasses import dataclass
 from typing import Callable
 
 from pydantic import BaseModel, Field, ValidationError
 
 from .backend import MerchantBackend
-from .types import ChangeProposal
+from .types import ChangeProposal, StockItem
 
 __all__ = ["TOOLS", "TOOL_SCHEMAS", "ToolSpec", "dispatch_tool"]
 
@@ -33,16 +34,18 @@ class SalesArgs(BaseModel):
 
 class PriceChangeArgs(BaseModel):
     sku: str
-    new_price: float = Field(gt=0)
-    rationale: str = Field(min_length=1)
+    # allow_inf_nan=False：inf/nan 在工具边界就被判为 invalid_argument
+    new_price: float = Field(gt=0, allow_inf_nan=False)
+    # min_length=1 + \S：空白字符串与空串都不算给了理由
+    rationale: str = Field(min_length=1, pattern=r"\S")
     evidence: list[str] = Field(min_length=1)
 
 
 class PromoArgs(BaseModel):
     sku: str
-    budget: float = Field(gt=0)
+    budget: float = Field(gt=0, allow_inf_nan=False)
     duration_days: int = Field(default=3, ge=1, le=30)
-    rationale: str = Field(min_length=1)
+    rationale: str = Field(min_length=1, pattern=r"\S")
     evidence: list[str] = Field(min_length=1)
 
 
@@ -54,13 +57,26 @@ class ToolSpec:
     handler: Callable
 
 
+def _field_path(loc: tuple) -> str | None:
+    return ".".join(str(p) for p in loc) if loc else None
+
+
+def _invalid_argument(e: ValidationError) -> dict:
+    """Pydantic 校验失败的统一出口：args 校验与提案模型构造共用同一 shape。"""
+    errors = e.errors()
+    details = "；".join(
+        f"{_field_path(err['loc']) or '<root>'}: {err['msg']}" for err in errors)
+    return {"error": "invalid_argument", "field": _field_path(errors[0]["loc"]),
+            "message": f"参数校验失败：{details}"}
+
+
 def _list_products(a: ListProductsArgs, b: MerchantBackend) -> dict:
     return {"items": [p.model_dump() for p in b.list_products(a.query, a.limit)]}
 
 
 def _get_stock(a: GetStockArgs, b: MerchantBackend) -> dict:
     """按请求的 SKU 顺序回填库存；不依赖后端行序，未知 SKU 单独列在 missing。"""
-    found: dict[str, object] = {}
+    found: dict[str, StockItem] = {}
     for item in b.get_stock(a.skus):
         found.setdefault(item.sku, item)
     items: list[dict] = []
@@ -90,9 +106,14 @@ def _propose_price_change(a: PriceChangeArgs, b: MerchantBackend) -> dict:
     product = b.get_product(a.sku)
     if product is None:
         raise LookupError(f"SKU 不存在: {a.sku}")
-    staged = b.stage_change(ChangeProposal(
-        kind="price", sku=a.sku, payload={"new_price": a.new_price},
-        rationale=a.rationale, evidence=a.evidence))
+    try:
+        proposal = ChangeProposal(
+            kind="price", sku=a.sku, payload={"new_price": a.new_price},
+            rationale=a.rationale, evidence=a.evidence)
+    except ValidationError as e:
+        # 提案模型若进一步收紧（如 rationale 非空白），也归到 invalid_argument
+        return _invalid_argument(e)
+    staged = b.stage_change(proposal)
     pct = (a.new_price - product.current_price) / product.current_price * 100
     return {"change_id": staged.id, "status": "pending",
             "summary": f"{a.sku} 价格由 {product.current_price} 调整为 {a.new_price}"
@@ -100,10 +121,14 @@ def _propose_price_change(a: PriceChangeArgs, b: MerchantBackend) -> dict:
 
 
 def _propose_promo_campaign(a: PromoArgs, b: MerchantBackend) -> dict:
-    staged = b.stage_change(ChangeProposal(
-        kind="promo", sku=a.sku,
-        payload={"budget": a.budget, "duration_days": a.duration_days},
-        rationale=a.rationale, evidence=a.evidence))
+    try:
+        proposal = ChangeProposal(
+            kind="promo", sku=a.sku,
+            payload={"budget": a.budget, "duration_days": a.duration_days},
+            rationale=a.rationale, evidence=a.evidence)
+    except ValidationError as e:
+        return _invalid_argument(e)
+    staged = b.stage_change(proposal)
     return {"change_id": staged.id, "status": "pending",
             "summary": f"{a.sku} 促销方案：预算 {a.budget} 元、持续 {a.duration_days} 天，"
                        f"理由：{a.rationale}。该变更待人工审批，未生效。"}
@@ -125,23 +150,23 @@ TOOL_SCHEMAS = [
 ]
 
 
-def _field_path(loc: tuple) -> str | None:
-    return ".".join(str(p) for p in loc) if loc else None
-
-
-def dispatch_tool(name: str, args: dict, backend: MerchantBackend) -> dict:
+def dispatch_tool(name: str, args: dict | str, backend: MerchantBackend) -> dict:
     """校验参数并执行工具；所有失败都转成结构化错误，不向外抛异常。"""
     spec = TOOLS.get(name)
     if spec is None:
         return {"error": "unknown_tool", "message": f"未知工具，可用：{sorted(TOOLS)}"}
+    if isinstance(args, str):
+        # 模型常把 function.arguments 直接给成字符串（spec §13）：先宽松解析，
+        # 只有 str 输入的 json.loads 会抛 JSONDecodeError，无需宽泛 except。
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            return {"error": "invalid_argument", "field": "arguments",
+                    "message": "参数不是合法 JSON"}
     try:
         parsed = spec.args_model.model_validate(args)
     except ValidationError as e:
-        errors = e.errors()
-        details = "；".join(
-            f"{_field_path(err['loc']) or '<root>'}: {err['msg']}" for err in errors)
-        return {"error": "invalid_argument", "field": _field_path(errors[0]["loc"]),
-                "message": f"参数校验失败：{details}"}
+        return _invalid_argument(e)
     try:
         return spec.handler(parsed, backend)
     except LookupError as e:

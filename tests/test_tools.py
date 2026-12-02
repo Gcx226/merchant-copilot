@@ -1,7 +1,5 @@
 import json
 
-import pytest
-
 from adapters.sqlite.backend import SQLiteMerchantBackend
 from core.merchant_agent.tools import TOOLS, TOOL_SCHEMAS, dispatch_tool
 
@@ -16,8 +14,7 @@ class SpyBackend(SQLiteMerchantBackend):
 
 def test_registry_excludes_write_effect_tools():
     assert "apply_change" not in TOOLS
-    assert set(TOOLS) == {"list_products", "get_stock", "sales_summary",
-                          "sales_trend", "propose_price_change", "propose_promo_campaign"}
+    assert set(TOOLS) == EXPECTED_TOOLS
     assert len(TOOL_SCHEMAS) == 6
 
 
@@ -153,3 +150,57 @@ def test_read_only_tools_never_mutate_products():
                        ("sales_trend", {"sku": "SKU-001"})]:
         assert "error" not in dispatch_tool(name, args, b)
     assert b.get_product("SKU-001").model_dump() == before
+
+
+# --- 追加：review 修复（空白理由、非有限数值、宽松 JSON 解析） ---
+
+def test_blank_rationale_is_invalid_argument_not_tool_failed():
+    """空白理由必须在工具边界被拦下：invalid_argument，而非落到 ChangeProposal 变 tool_failed。"""
+    b = SpyBackend(":memory:")
+    r = dispatch_tool("propose_price_change", {
+        "sku": "SKU-001", "new_price": 100, "rationale": "  ", "evidence": ["on_hand=1"]}, b)
+    assert r["error"] == "invalid_argument" and "rationale" in r["field"]
+    assert b.list_changes() == []
+
+    r = dispatch_tool("propose_promo_campaign", {
+        "sku": "SKU-001", "budget": 500, "rationale": "  ", "evidence": ["on_hand=1"]}, b)
+    assert r["error"] == "invalid_argument" and "rationale" in r["field"]
+    assert b.list_changes() == []
+
+
+def test_non_finite_price_is_invalid_argument():
+    b = SpyBackend(":memory:")
+    for bad in (float("inf"), float("nan")):
+        r = dispatch_tool("propose_price_change", {
+            "sku": "SKU-001", "new_price": bad, "rationale": "清库存",
+            "evidence": ["on_hand=1"]}, b)
+        assert r["error"] == "invalid_argument" and r["field"] == "new_price"
+    r = dispatch_tool("propose_promo_campaign", {
+        "sku": "SKU-001", "budget": float("inf"), "rationale": "清库存",
+        "evidence": ["on_hand=1"]}, b)
+    assert r["error"] == "invalid_argument" and r["field"] == "budget"
+    assert b.list_changes() == []
+
+
+def test_json_string_arguments_are_parsed():
+    """spec §13：模型把 function.arguments 给成字符串时也要能正常执行。"""
+    r = dispatch_tool("get_stock", '{"skus": ["SKU-001"]}', SpyBackend(":memory:"))
+    assert "error" not in r and r["items"][0]["sku"] == "SKU-001"
+
+    b = SpyBackend(":memory:")
+    r = dispatch_tool("propose_price_change", json.dumps({
+        "sku": "SKU-001", "new_price": 100, "rationale": "库存高",
+        "evidence": ["on_hand=380"], "sku_note": "忽略额外字段"}), b)
+    assert r["status"] == "pending" and r["change_id"]
+
+
+def test_malformed_json_string_arguments_is_invalid_argument():
+    for bad in ('{"skus": [', "not json at all", ""):
+        r = dispatch_tool("get_stock", bad, SpyBackend(":memory:"))
+        assert r["error"] == "invalid_argument" and r["field"] == "arguments"
+        assert "JSON" in r["message"]
+
+
+def test_unknown_tool_still_wins_over_malformed_json():
+    r = dispatch_tool("drop_table", "{", SpyBackend(":memory:"))
+    assert r["error"] == "unknown_tool"
