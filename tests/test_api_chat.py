@@ -1,0 +1,322 @@
+"""`/chat` SSE 接口：事件流、会话隔离、异常兜底与提前关闭。
+
+httpx 0.29 的 ASGITransport 会把整个响应体缓冲后一次性返回，传输层无法复现
+「客户端中途断开」，因此该场景改为直接驱动路由返回的 `StreamingResponse`
+（取若干帧后 `body_iterator.aclose()`），验证端点的 finally 关闭 Agent 生成器、
+由 Agent 补齐悬空的工具回复。
+"""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from starlette.requests import Request
+
+from adapters.sqlite.backend import SQLiteMerchantBackend
+from api.app import create_app
+from api.chat import ChatRequest, _close_abandoned as close_abandoned, chat as chat_endpoint
+from tests.fakes import ScriptedLLM
+
+DONE = "data: [DONE]"
+
+
+def make_client(llm):
+    app = create_app(backend=SQLiteMerchantBackend(":memory:"), llm=llm)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+def make_app(llm):
+    """返回 (app, client)：需要检查 app.state.sessions 的用例用这个。"""
+    app = create_app(backend=SQLiteMerchantBackend(":memory:"), llm=llm)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    return app, client
+
+
+def sse_lines(body: str) -> list[str]:
+    return [line for line in body.splitlines() if line.startswith("data: ")]
+
+
+def sse_events(body: str) -> list[dict]:
+    """把 SSE 响应体解析成事件列表（忽略 `data: [DONE]` 终止符）。"""
+    return [json.loads(line[len("data: "):]) for line in sse_lines(body) if line != DONE]
+
+
+def make_request(app) -> Request:
+    return Request({"type": "http", "method": "POST", "path": "/chat",
+                    "headers": [], "app": app})
+
+
+async def drive_asgi_until_disconnect(app, session_id: str, message: str,
+                                     frames: int) -> None:
+    """按真实 ASGI 协议跑一次 `/chat`，发出 frames 帧后宣告断开。
+
+    `send` 里刻意放一个可取消点：真实 uvicorn 的 send 要做 IO，只有在那里让出
+    控制权，Starlette 的断连取消才能像生产一样落在 body_iterator 之外
+    （这也正是「客户端硬断开后生成器被遗弃」这条路径的来源）。
+    """
+    body = json.dumps({"session_id": session_id, "message": message}).encode()
+    sent: list[dict] = []
+    received = {"n": 0}
+
+    async def receive():
+        if received["n"] == 0:
+            received["n"] = 1
+            return {"type": "http.request", "body": body, "more_body": False}
+        while len([m for m in sent if m["type"] == "http.response.body"]) < frames:
+            await asyncio.sleep(0)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        await asyncio.sleep(0)
+        sent.append(message)
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "path": "/chat", "raw_path": b"/chat", "query_string": b"",
+        "root_path": "", "scheme": "http", "server": ("test", 80),
+        "client": ("127.0.0.1", 1),
+        "headers": [(b"host", b"test"), (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode())],
+    }
+    await asyncio.wait_for(app(scope, receive, send), timeout=5)
+    assert sent[0]["type"] == "http.response.start"
+    assert len([m for m in sent if m["type"] == "http.response.body"]) >= frames
+
+
+def tool_reply_pairing(messages: list[dict]) -> tuple[list[str], list[str]]:
+    announced = [c["id"] for m in messages if m.get("tool_calls") for c in m["tool_calls"]]
+    replied = [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+    return announced, replied
+
+
+class FlakyLLM:
+    """首轮正常回文本，之后的每次流都抛异常：模拟 LLM 侧流式失败。"""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def stream_chat(self, messages, tools):
+        self.calls += 1
+        if self.calls > 1:
+            raise RuntimeError("stream boom")
+        yield {"text": "好的"}
+
+
+async def test_chat_streams_sse_events():
+    llm = ScriptedLLM([[{"text": "你好"}]])
+    async with make_client(llm) as client:
+        async with client.stream("POST", "/chat",
+                                 json={"session_id": "s1", "message": "hi"}) as resp:
+            assert resp.headers["content-type"].startswith("text/event-stream")
+            events = [json.loads(line[6:]) async for line in resp.aiter_lines()
+                      if line.startswith("data: {")]
+    assert events[-1]["type"] == "turn_complete"
+
+
+async def test_session_history_persists_across_turns():
+    llm = ScriptedLLM([[{"text": "一"}], [{"text": "二"}]])
+    app = create_app(backend=SQLiteMerchantBackend(":memory:"), llm=llm)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for msg in ("a", "b"):
+            async with client.stream("POST", "/chat", json={"session_id": "s", "message": msg}) as r:
+                [line async for line in r.aiter_lines()]
+    assert len(app.state.sessions["s"]) == 4  # 2 轮 × (user + assistant)
+
+
+async def test_stream_ends_with_done_sentinel_after_events():
+    llm = ScriptedLLM([[{"text": "好"}]])
+    async with make_client(llm) as client:
+        resp = await client.post("/chat", json={"session_id": "s", "message": "hi"})
+    body = resp.text
+    assert body.endswith(f"{DONE}\n\n")
+    # 每个事件一帧：`data: ...\n\n`
+    assert all(line.startswith("data: ") for line in body.splitlines() if line)
+    assert sse_lines(body)[-1] == DONE
+    assert sse_events(body)[-1] == {"type": "turn_complete", "reason": "end_turn"}
+
+
+async def test_llm_stream_failure_emits_error_then_done_and_keeps_session_alive():
+    app, _ = make_app(FlakyLLM())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post("/chat", json={"session_id": "s", "message": "第一轮"})
+        assert sse_events(first.text)[-1] == {"type": "turn_complete", "reason": "end_turn"}
+
+        boom = await client.post("/chat", json={"session_id": "s", "message": "第二轮"})
+        # 服务端不崩：仍是 200、仍是完整 SSE 帧、仍以 [DONE] 收尾
+        assert boom.status_code == 200
+        assert sse_lines(boom.text)[-1] == DONE
+        events = sse_events(boom.text)
+        errors = [e for e in events if e["type"] == "error"]
+        assert len(errors) == 1, events
+        assert "stream boom" in errors[0]["message"]
+        assert "turn_complete" not in {e["type"] for e in events}
+
+        # 历史：上一轮原样保留，失败轮只留下那条 user 消息（没有伪造的 assistant）
+        assert app.state.sessions["s"] == [
+            {"role": "user", "content": "第一轮"},
+            {"role": "assistant", "content": "好的"},
+            {"role": "user", "content": "第二轮"},
+        ]
+
+        # 服务仍可继续接单：另一个会话照常走完（仍是错误帧，但连接完整）
+        again = await client.post("/chat", json={"session_id": "t", "message": "hi"})
+        assert again.status_code == 200
+        assert sse_lines(again.text)[-1] == DONE
+
+
+async def test_tool_turn_streams_tool_call_and_change_proposal():
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "propose_price_change",
+                          "arguments": {"sku": "SKU-012", "new_price": 88.0,
+                                        "rationale": "库存压货，需拉动动销",
+                                        "evidence": ["on_hand=48", "units_sold=12"]}}]}],
+        [{"text": "已提交，待审批"}],
+    ])
+    app, _ = make_app(llm)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/chat", json={"session_id": "p", "message": "给 SKU-012 降价"})
+
+    events = sse_events(resp.text)
+    assert [e["type"] for e in events] == [
+        "session", "tool_call", "change_proposal", "text_delta", "turn_complete"]
+
+    change = events[2]["change"]
+    assert change["status"] == "pending"
+    # 提案确实落了库，且事件里带的就是那条 change_id
+    assert [c.id for c in app.state.backend.list_changes()] == [change["change_id"]]
+
+    # OpenAI 契约历史：user → assistant(tool_calls) → tool → assistant
+    history = app.state.sessions["p"]
+    assert [m["role"] for m in history] == ["user", "assistant", "tool", "assistant"]
+    assert history[1]["tool_calls"][0]["id"] == "t1"
+    assert history[2]["tool_call_id"] == "t1"
+
+
+async def test_sessions_do_not_share_history():
+    llm = ScriptedLLM([[{"text": "一"}], [{"text": "二"}], [{"text": "三"}]])
+    app, _ = make_app(llm)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for sid, msg in (("a", "第一"), ("b", "第二"), ("a", "第三")):
+            await client.post("/chat", json={"session_id": sid, "message": msg})
+
+    # 第三次请求（会话 a 的第二轮）交给模型的只有 a 的历史
+    third = llm.received[2]["messages"]
+    assert third[0]["role"] == "system"
+    assert [m["content"] for m in third[1:]] == ["第一", "一", "第三"]
+    assert set(app.state.sessions) == {"a", "b"}
+    assert len(app.state.sessions["a"]) == 4
+    assert len(app.state.sessions["b"]) == 2
+
+
+async def test_session_event_echoes_id_once_and_generates_one_when_missing():
+    llm = ScriptedLLM([[{"text": "一"}], [{"text": "二"}]])
+    app, _ = make_app(llm)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        known = await client.post("/chat", json={"session_id": "s1", "message": "hi"})
+        assert [e for e in sse_events(known.text) if e["type"] == "session"] == [
+            {"type": "session", "session_id": "s1"}]
+
+        # session_id 可省略：服务端生成并通过 session 事件回传，历史按它归档
+        anon = await client.post("/chat", json={"message": "hi"})
+        generated = [e["session_id"] for e in sse_events(anon.text) if e["type"] == "session"]
+        assert len(generated) == 1 and generated[0]
+        assert generated[0] in app.state.sessions
+        assert generated[0] != "s1"
+
+
+async def test_missing_message_is_rejected():
+    llm = ScriptedLLM([[{"text": "一"}]])
+    async with make_client(llm) as client:
+        resp = await client.post("/chat", json={"session_id": "s"})
+    assert resp.status_code == 422
+
+
+async def test_early_close_still_leaves_paired_tool_replies():
+    llm = ScriptedLLM([[
+        {"tool_calls": [
+            {"id": "t1", "name": "get_stock", "arguments": {"skus": ["SKU-012"]}},
+            {"id": "t2", "name": "sales_summary", "arguments": {"sku": "SKU-012"}},
+        ]},
+    ]])
+    app, _ = make_app(llm)
+    resp = await chat_endpoint(ChatRequest(session_id="d", message="查库存"), make_request(app))
+    iterator = resp.body_iterator
+
+    # 取到第三条 tool_call 帧为止：此时 t1 已执行并落库回复，t2 尚未执行
+    frames = [json.loads((await iterator.__anext__())[len("data: "):]) for _ in range(3)]
+    assert [f["type"] for f in frames] == ["session", "tool_call", "tool_call"]
+    assert [f["name"] for f in frames[1:]] == ["get_stock", "sales_summary"]
+    await iterator.aclose()  # 等价于客户端断开后端点关闭生成器
+
+    history = app.state.sessions["d"]
+    assert [m["role"] for m in history] == ["user", "assistant", "tool", "tool"]
+    # assistant(tool_calls) 的每个 id 都有配对回复：t1 是真实结果，t2 被标为 interrupted
+    assert [m["tool_call_id"] for m in history if m["role"] == "tool"] == ["t1", "t2"]
+    assert "error" not in json.loads(history[2]["content"])
+    assert json.loads(history[3]["content"])["error"] == "interrupted"
+
+
+@pytest.mark.parametrize("frames", [1, 2])  # 断在第一/第二条工具调用处：历史必然悬空
+async def test_abandoned_stream_is_closed_before_next_turn(frames):
+    """客户端硬断开后，Starlette 丢掉 body_iterator、端点 finally 不保证执行；
+    下一轮开始前必须补写悬空的工具回复，否则发给模型的历史不合法。"""
+    llm = ScriptedLLM([
+        [{"tool_calls": [
+            {"id": "t1", "name": "get_stock", "arguments": {"skus": ["SKU-012"]}},
+            {"id": "t2", "name": "get_stock", "arguments": {"skus": ["SKU-013"]}},
+        ]}],
+        [{"text": "查完了"}],
+    ])
+    app, _ = make_app(llm)
+
+    await drive_asgi_until_disconnect(app, session_id="d", message="查库存", frames=frames)
+
+    # 断开当下：assistant(tool_calls) 已落历史，但工具回复还没写全
+    announced, replied = tool_reply_pairing(app.state.sessions["d"])
+    assert announced == ["t1", "t2"]
+    assert set(announced) - set(replied)
+
+    # 同一会话的下一轮：先关掉被遗弃的生成器（Agent 补写 interrupted 回复）再开跑
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/chat", json={"session_id": "d", "message": "继续"})
+    assert sse_events(resp.text)[-1] == {"type": "turn_complete", "reason": "end_turn"}
+
+    announced, replied = tool_reply_pairing(app.state.sessions["d"])
+    assert sorted(announced) == sorted(replied) == ["t1", "t2"]
+    # 交给模型的请求里同样是配对的：每个 tool_call_id 都有回复
+    sent_announced, sent_replied = tool_reply_pairing(llm.received[-1]["messages"])
+    assert sorted(sent_announced) == sorted(sent_replied) == ["t1", "t2"]
+    assert app.state.inflight == {}  # 收尾后不再留引用
+
+
+async def test_close_abandoned_tolerates_generator_running_elsewhere():
+    """同一会话并发两轮时，旧生成器可能正被另一轮驱动：aclose 会抛
+    RuntimeError，收敛函数必须吞掉它而不是让新请求 500。"""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def stream():
+        started.set()
+        await release.wait()
+        yield 1
+
+    gen = stream()
+    running = asyncio.create_task(gen.__anext__())
+    await started.wait()
+    assert gen.ag_running
+
+    await close_abandoned(gen)  # 不抛异常，也不打断那一轮
+
+    release.set()
+    assert await running == 1
+    await gen.aclose()
+
+
+async def test_create_app_wires_injected_dependencies():
+    llm = ScriptedLLM([])
+    backend = SQLiteMerchantBackend(":memory:")
+    app = create_app(backend=backend, llm=llm)
+    assert app.state.backend is backend
+    assert app.state.llm is llm
+    assert "不得虚构" in app.state.system_prompt  # 技能与硬规则确实注入
+    assert app.state.sessions == {}
