@@ -26,32 +26,52 @@ def check_guardrails(proposal: ChangeProposal, product: Product,
     """返回全部命中的违规；空列表表示可以放行。"""
     out: list[Violation] = []
     if proposal.kind == "price":
-        new_price = float(proposal.payload.get("new_price", 0))
+        raw_price = proposal.payload.get("new_price", 0)
+        try:
+            new_price = float(raw_price)
+        except (TypeError, ValueError):
+            # 非数字 payload 一律判违规（fail closed），不抛异常
+            out.append(Violation(
+                rule="invalid_price",
+                message=f"新价格必须为正数，当前 {raw_price} 元"))
+            return out
         if new_price <= 0:
-            out.append(Violation(rule="invalid_price", message="新价格必须为正数"))
+            out.append(Violation(
+                rule="invalid_price",
+                message=f"新价格必须为正数，当前 {new_price} 元"))
             return out
         floor = product.list_price * MIN_DISCOUNT_RATIO
         if new_price < floor:
             out.append(Violation(
                 rule="min_discount",
-                message=f"折扣低于 {MIN_DISCOUNT_RATIO:.0%}（最低 {floor:.2f} 元）",
+                message=f"折扣低于 {MIN_DISCOUNT_RATIO:.0%}（最低 {floor:.2f} 元），"
+                        f"当前 {new_price:.2f} 元",
                 limit=round(floor, 2), actual=new_price))
         ceiling = product.current_price * (1 + MAX_INCREASE_RATIO)
         if product.current_price and new_price > ceiling:
             out.append(Violation(
                 rule="max_increase",
-                message=f"单次涨幅超过 {MAX_INCREASE_RATIO:.0%}（上限 {ceiling:.2f} 元）",
+                message=f"单次涨幅超过 {MAX_INCREASE_RATIO:.0%}（上限 {ceiling:.2f} 元），"
+                        f"当前 {new_price:.2f} 元",
                 limit=round(ceiling, 2), actual=new_price))
         if recent_price_changes_24h >= MAX_DAILY_PRICE_CHANGES:
             out.append(Violation(
                 rule="max_daily_price_changes",
-                message=f"24 小时内价格变更已达上限 {MAX_DAILY_PRICE_CHANGES} 次",
+                message=f"24 小时内价格变更已达上限 {MAX_DAILY_PRICE_CHANGES} 次，"
+                        f"当前 {recent_price_changes_24h} 次",
                 limit=MAX_DAILY_PRICE_CHANGES, actual=recent_price_changes_24h))
     elif proposal.kind == "promo":
-        budget = float(proposal.payload.get("budget", 0))
-        if budget > MAX_PROMO_BUDGET:
-            out.append(Violation(
-                rule="max_promo_budget",
-                message=f"活动预算超过上限 {MAX_PROMO_BUDGET:.0f} 元",
-                limit=MAX_PROMO_BUDGET, actual=budget))
+        raw_budget = proposal.payload.get("budget", 0)
+        try:
+            budget = float(raw_budget)
+        except (TypeError, ValueError):
+            # 非数字预算同样 fail closed：判违规并跳过预算比较
+            out.append(Violation(rule="invalid_budget", message="预算必须为数字"))
+        else:
+            if budget > MAX_PROMO_BUDGET:
+                out.append(Violation(
+                    rule="max_promo_budget",
+                    message=f"活动预算超过上限 {MAX_PROMO_BUDGET:.0f} 元，"
+                            f"当前 {budget:.0f} 元",
+                    limit=MAX_PROMO_BUDGET, actual=budget))
     return out

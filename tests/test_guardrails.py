@@ -20,9 +20,11 @@ def test_discount_floor():
 
 
 def test_increase_cap_uses_current_price():
-    p = PRODUCT.model_copy(update={"current_price": 100.0})
-    assert check_guardrails(price_proposal(130.0), p, 0)[0].rule == "max_increase"
-    assert check_guardrails(price_proposal(119.0), p, 0) == []
+    # 上限必须按 current_price=80 算（96），而不是 list_price=100 的 120：
+    # 100 在 list_price 口径下不会触发，只有 current_price 口径才会拦。
+    p = PRODUCT.model_copy(update={"list_price": 100.0, "current_price": 80.0})
+    assert [x.rule for x in check_guardrails(price_proposal(100.0), p, 0)] == ["max_increase"]
+    assert check_guardrails(price_proposal(96.0), p, 0) == []
 
 
 def test_daily_change_cap():
@@ -34,6 +36,41 @@ def test_promo_budget_cap():
     promo = ChangeProposal(kind="promo", sku="SKU-001", payload={"budget": 6000},
                            rationale="大促", evidence=["e"])
     assert [x.rule for x in check_guardrails(promo, PRODUCT, 0)] == ["max_promo_budget"]
+
+
+# 非数值 / 缺失 payload 必须 fail closed（判违规），不能抛异常。
+def test_invalid_price_non_numeric_fails_closed():
+    assert [x.rule for x in check_guardrails(price_proposal("abc"), PRODUCT, 0)] == [
+        "invalid_price"]
+
+
+def test_invalid_price_negative_fails_closed():
+    v = check_guardrails(price_proposal(-1.0), PRODUCT, 0)
+    assert [x.rule for x in v] == ["invalid_price"]
+    assert "当前 -1.0 元" in v[0].message  # 文案必须带实际值，不只给限制
+
+
+def test_invalid_price_missing_fails_closed():
+    no_price = ChangeProposal(kind="price", sku="SKU-001", payload={},
+                              rationale="缺 new_price", evidence=["e"])
+    assert [x.rule for x in check_guardrails(no_price, PRODUCT, 0)] == ["invalid_price"]
+
+
+def test_invalid_budget_non_numeric_fails_closed():
+    promo = ChangeProposal(kind="promo", sku="SKU-001", payload={"budget": "abc"},
+                           rationale="预算脏数据", evidence=["e"])
+    assert [x.rule for x in check_guardrails(promo, PRODUCT, 0)] == ["invalid_budget"]
+
+
+# 阈值等号必须放行（>= / <= 语义），避免把边界价误判为违规。
+def test_boundaries_are_inclusive():
+    p = PRODUCT.model_copy(update={"list_price": 100.0, "current_price": 100.0})
+    assert check_guardrails(price_proposal(70.0), p, 0) == []              # 恰好 7 折
+    assert check_guardrails(price_proposal(120.0), p, 0) == []             # 恰好 +20%
+    promo = ChangeProposal(kind="promo", sku="SKU-001", payload={"budget": 5000},
+                           rationale="恰好到顶", evidence=["e"])
+    assert check_guardrails(promo, p, 0) == []                             # 恰好 5000 元
+    assert check_guardrails(price_proposal(95.0), p, 1) == []              # 已 1 次仍放行
 
 
 # 计数接口：护栏的 24 小时频次数据源。变更类型与 SKU 以 changes 表为准，
