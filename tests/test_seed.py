@@ -28,6 +28,16 @@ def test_sku_012_is_low_stock_high_sales():
     assert units > 200
 
 
+def test_return_rates_are_realistic_with_quality_outliers():
+    conn = init_db(":memory:")
+    ensure_seeded(conn)
+    rows = conn.execute(
+        "SELECT sku, SUM(units), SUM(returns) FROM sales GROUP BY sku").fetchall()
+    rate = {sku: (rt / units if units else 0.0) for sku, units, rt in rows}
+    assert sum(1 for r in rate.values() if r < 0.10) >= 20
+    assert rate["SKU-014"] > 0.15
+
+
 def test_product_titles_start_with_own_category():
     conn = init_db(":memory:")
     ensure_seeded(conn)

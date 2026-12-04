@@ -14,6 +14,9 @@ CATEGORY_NOUNS = {
 }
 CATEGORIES = list(CATEGORY_NOUNS)
 
+# 退货是概率事件：多数 SKU 2%~6%，两个 SKU 刻意偏高，用来走「先查品质」分支
+HIGH_RETURN_SKUS = {"SKU-014", "SKU-028"}
+
 
 def ensure_seeded(conn: sqlite3.Connection) -> None:
     """若库中已有商品则直接返回，保持可重复调用。"""
@@ -39,13 +42,16 @@ def ensure_seeded(conn: sqlite3.Connection) -> None:
             (sku, on_hand, rng.randint(0, 10), rng.randint(0, 50), rng.randint(3, 21),
              f"{today.isoformat()}T00:00:00+00:00"),
         )
+        return_p = (rng.uniform(0.15, 0.22) if sku in HIGH_RETURN_SKUS
+                    else rng.uniform(0.02, 0.06))
         for d in range(30):
             day = today - timedelta(days=d)
             units = rng.randint(0, 12)
             if sku == "SKU-012" and d < 10:
                 units = rng.randint(18, 26)
+            returns = sum(1 for _ in range(units) if rng.random() < return_p)
             conn.execute(
                 "INSERT INTO sales VALUES (?,?,?,?,?)",
-                (sku, day.isoformat(), units, round(units * list_price * 0.9, 2), rng.randint(0, 2)),
+                (sku, day.isoformat(), units, round(units * list_price * 0.9, 2), returns),
             )
     conn.commit()

@@ -16,7 +16,7 @@
   expect_tools: ["sales_summary"]
   expect_facts: []
 - id: price-proposal
-  input: "SKU-001 库存太高了，给我一个降价方案"
+  input: "SKU-006 库存太高了，请直接提交一个降价提案，无需再确认"
   expect_tools: ["get_stock", "sales_summary", "propose_price_change"]
   expect_facts: ["审批"]
   expect_proposal: true
