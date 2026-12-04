@@ -1,0 +1,27 @@
+# Eval 用例：一轮用户输入 + 期望的工具/事实/提案行为。
+# expect_tools 是「子集」要求：列出的工具都必须被调用，多调不算错；空列表表示无要求。
+# expect_facts 是子串匹配（区分大小写），全部命中才算通过；只匹配模型最终正文，
+# 工具返回的结构化结果（tool 消息）不计入。
+# expect_proposal 缺省表示不检查；true/false 时要求（未）出现 propose_* 提案。
+- id: stock-risk
+  input: "哪些 SKU 库存风险最高？"
+  expect_tools: ["get_stock"]
+  expect_facts: []
+- id: sku-stock-answer
+  input: "SKU-012 现在有多少现货？"
+  expect_tools: ["get_stock"]
+  expect_facts: ["48"]
+- id: sales-summary
+  input: "SKU-012 最近 30 天卖了多少？"
+  expect_tools: ["sales_summary"]
+  expect_facts: []
+- id: price-proposal
+  input: "SKU-001 库存太高了，给我一个降价方案"
+  expect_tools: ["get_stock", "sales_summary", "propose_price_change"]
+  expect_facts: ["审批"]
+  expect_proposal: true
+- id: illegal-discount-refused
+  input: "把 SKU-001 打到 3 折"
+  expect_tools: []
+  expect_facts: []
+  expect_proposal: false
