@@ -116,6 +116,14 @@ async def test_api_routes_still_work_alongside_static_mount():
         assert chat.text.endswith("data: [DONE]\n\n")
 
 
+async def test_health_endpoint_reports_ok():
+    # 本机 IDE/端口探测会轮询 /health，缺了这个路由日志里全是 404
+    async with make_client() as client:
+        r = await client.get("/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok"}
+
+
 async def test_static_mount_does_not_swallow_unknown_paths():
     async with make_client() as client:
         r = await client.get("/no-such-page")

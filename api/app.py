@@ -44,6 +44,12 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None) -> FastAPI:
     # 被硬断开丢下的那一轮只有显式 aclose 才会补齐工具回复，否则会在某个 GC
     # 时刻补写，与下一次开跑前的历史修复撞车、补出重复的 tool_call_id。
     app.state.turns = {}
+
+    # 存活探针：不碰后端与 LLM，只回报进程可服务。注册在静态挂载之前
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     app.include_router(chat.router)
     # 审批路由单独挂载：它是唯一能触发生效的 HTTP 路径，与 /chat 的职责严格分离
     app.include_router(changes.router)
