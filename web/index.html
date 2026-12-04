@@ -473,6 +473,35 @@
     }
   }
 
+  var CARD_STATUS = {
+    pending: '待审批（未生效）',
+    applied: '已通过（已生效）',
+    rejected: '已驳回（未生效）'
+  };
+
+  function setCardStatus(meta, status) {
+    var id = meta.dataset.changeId;
+    meta.textContent = '编号 ' + (id || '—') + ' · 状态 ' + (CARD_STATUS[status] || CARD_STATUS.pending);
+  }
+
+  // 对话里的提案卡片是提交时刻的快照；审批后从 /changes 回读真实状态，
+  // 避免已通过的提案一直显示"待审批"。失败时静默，右侧队列仍是权威状态。
+  async function syncProposalCards() {
+    var cards = el.log.querySelectorAll('.msg.proposal .meta[data-change-id]');
+    if (!cards.length) return;
+    try {
+      var resp = await fetch('/changes');
+      if (!resp.ok) return;
+      var data = await resp.json();
+      var byId = {};
+      (data.changes || []).forEach(function (c) { byId[c.id] = c.status; });
+      for (var i = 0; i < cards.length; i++) {
+        var status = byId[cards[i].dataset.changeId];
+        if (status) setCardStatus(cards[i], status);
+      }
+    } catch (e) { /* 静默：不打断对话 */ }
+  }
+
   function renderProposal(change) {
     change = change || {};
     var box = document.createElement('div');
@@ -484,7 +513,8 @@
     summary.textContent = change.summary || ('变更 ' + (change.change_id || '') + ' 已暂存');
     var meta = document.createElement('span');
     meta.className = 'meta';
-    meta.textContent = '编号 ' + (change.change_id || '—') + ' · 状态 待审批（未生效）';
+    meta.dataset.changeId = change.change_id || '';
+    setCardStatus(meta, 'pending');
 
     box.appendChild(title);
     box.appendChild(summary);
@@ -704,6 +734,7 @@
     } finally {
       if (btn) btn.disabled = false;
       loadChanges();
+      syncProposalCards();
     }
   }
 
@@ -763,6 +794,7 @@
   el.filter.addEventListener('change', function () { loadChanges(); });
 
   showNotice('通过前请核对护栏与理由：护栏在审批时刻按当前商品状态重新校验。', 'info');
+  syncProposalCards();
   el.msg.focus();
 })();
 </script>

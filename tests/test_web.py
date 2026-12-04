@@ -82,6 +82,14 @@ async def test_page_stream_and_approval_contract(token):
     assert token in body
 
 
+async def test_proposal_cards_reflect_decision_status():
+    # 提案卡片是提交时刻的快照，审批后要从 /changes 回读状态，不能一直停在"待审批"
+    body = (await fetch_index()).text
+    assert "syncProposalCards" in body
+    assert "已通过（已生效）" in body
+    assert "已驳回（未生效）" in body
+
+
 async def test_page_is_offline_and_self_contained():
     body = (await fetch_index()).text
     # 离线 demo：不引任何外部资源（无 CDN、无外部字体、无构建产物）
