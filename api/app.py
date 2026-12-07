@@ -14,7 +14,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from api import changes, chat
+from api import changes, chat, insights
 from api.deps import default_backend, default_llm, system_prompt
 
 __all__ = ["WEB_DIR", "create_app"]
@@ -53,6 +53,8 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None) -> FastAPI:
     app.include_router(chat.router)
     # 审批路由单独挂载：它是唯一能触发生效的 HTTP 路径，与 /chat 的职责严格分离
     app.include_router(changes.router)
+    # 只读经营视图：概览页的 KPI / 商品 / 趋势，全部为纯查询
+    app.include_router(insights.router)
     # 后台单页必须最后挂：挂 "/" 会兜住所有未匹配路径
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app

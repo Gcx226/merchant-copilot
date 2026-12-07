@@ -115,7 +115,11 @@ def _propose_price_change(a: PriceChangeArgs, b: MerchantBackend) -> dict:
         return _invalid_argument(e)
     staged = b.stage_change(proposal)
     pct = (a.new_price - product.current_price) / product.current_price * 100
-    return {"change_id": staged.id, "status": "pending",
+    # 除 summary 外回传结构化提案字段：SSE 的 change_proposal 帧直接透传本结果，
+    # 前端据此渲染提案类型与理由（change_id 单独查询也可，但少一次往返）。
+    return {"change_id": staged.id, "status": "pending", "kind": "price",
+            "sku": a.sku, "payload": proposal.payload,
+            "rationale": a.rationale, "evidence": a.evidence,
             "summary": f"{a.sku} 价格由 {product.current_price} 调整为 {a.new_price}"
                        f"（{pct:+.1f}%），理由：{a.rationale}。该变更待人工审批，未生效。"}
 
@@ -129,7 +133,9 @@ def _propose_promo_campaign(a: PromoArgs, b: MerchantBackend) -> dict:
     except ValidationError as e:
         return _invalid_argument(e)
     staged = b.stage_change(proposal)
-    return {"change_id": staged.id, "status": "pending",
+    return {"change_id": staged.id, "status": "pending", "kind": "promo",
+            "sku": a.sku, "payload": proposal.payload,
+            "rationale": a.rationale, "evidence": a.evidence,
             "summary": f"{a.sku} 促销方案：预算 {a.budget} 元、持续 {a.duration_days} 天，"
                        f"理由：{a.rationale}。该变更待人工审批，未生效。"}
 

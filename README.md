@@ -11,7 +11,14 @@ cp .env.example .env                       # 填入 OPENAI_API_KEY / OPENAI_BASE
 .venv/Scripts/python -m uvicorn api.app:create_app --factory --reload --port 8000 --env-file .env
 ```
 
-打开 http://localhost:8000 使用后台。
+打开 http://localhost:8000 使用后台，三个页面：
+
+- **经营概览**（`#/`）：KPI 卡、30 天销量/营收趋势、库存风险榜（断货 < 14 天 / 滞销 > 60 天）、
+  高退货率 SKU、商品明细（服务端分页搜索）；
+- **对话参谋**（`#/chat`）：与 Agent 流式对话，工具调用以 chip 展示，提案卡片内联渲染
+  （切换页面不丢会话，卡片状态与审批结果同步）；
+- **审批中心**（`#/approvals`）：按状态筛选提案、展开看理由/证据/参数、通过或驳回（驳回必填原因），
+  护栏拦截的违规项在弹窗内逐条列出。
 
 `--env-file .env` 不能省：代码只用 `os.getenv` 读环境（`core/merchant_agent/llm.py`、`api/deps.py`），
 **没有任何自动加载 `.env` 的逻辑**；`uvicorn[standard]` 自带 python-dotenv，靠这个开关把文件喂给进程。
@@ -37,7 +44,7 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 测试：
 
 ```bash
-.venv/Scripts/python -m pytest            # 200 passed
+.venv/Scripts/python -m pytest            # 180 passed
 ```
 
 ### 切换模型
@@ -67,6 +74,31 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 ```
 
 关键隔离：`apply_change` 不在工具注册表中，模型无调用途径。
+
+只读经营视图走独立接口（`api/insights.py`，全部 `async def` 且无 await——共享 SQLite 连接
+不能被扔进线程池并发访问）：`GET /api/overview`、`GET /api/products?q=&limit=&offset=`、
+`GET /api/sales/trend?days=`。`/chat` 与 `/changes` 契约不变。
+
+## 前端
+
+源码在 `frontend/`（Vue 3 `<script setup>` + Vite + Element Plus + ECharts，路由用 hash 模式，
+不需要服务端 SPA 回退）。构建产物输出到 `web/` 并**随仓库提交**——启动仍然只有
+`python -m uvicorn ...` 一条命令，不需要 Node 环境。
+
+```bash
+cd frontend
+npm ci
+npm run build      # 产物写入 ../web（emptyOutDir，会清掉上一版 assets）
+```
+
+改前端后记得重新 build 再启动，否则 `/` 仍是上一版产物。开发模式：
+
+```bash
+cd frontend
+npm run dev        # Vite dev server，/chat 与 /api 代理到 127.0.0.1:8000
+```
+
+后端需先在 8000 端口起好。`node_modules` 不入库（见 `.gitignore`），首次克隆后跑 `npm ci`。
 
 ## 审批护栏
 
@@ -140,8 +172,9 @@ $env:MERCHANT_LLM_MODEL="deepseek-chat"
 | `core/merchant_agent/` | 领域模型、Backend 协议、工具契约、Agent 循环、审批护栏 |
 | `skills/` | 三个技能（Markdown，运行时注入提示词） |
 | `adapters/sqlite/` | SQLite 实现与种子数据 |
-| `api/` | FastAPI 路由（对话 / 审批） |
-| `web/` | 单页审批后台 |
+| `api/` | FastAPI 路由（对话 / 审批 / 只读经营视图）与 `/health` |
+| `frontend/` | 前端源码（Vue 3 + Vite + Element Plus + ECharts），`npm run build` 输出到 `web/` |
+| `web/` | 前端构建产物（已提交；后端一条 uvicorn 命令即带完整三页前端） |
 | `evals/` | 用例与指标执行器 |
 | `tests/` | pytest 套件：单元、API、eval、Web 页与 README 契约（`:memory:` 库 + 脚本化 LLM） |
 | `docs/` | 设计文档与实施计划 |

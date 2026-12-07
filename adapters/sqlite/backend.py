@@ -70,6 +70,149 @@ class SQLiteMerchantBackend:
         ).fetchall()
         return SalesTrend(sku=sku, points=[self._trend_point(r) for r in rows])
 
+    # ── 只读经营视图：供后台概览页使用，不涉及任何写操作 ──
+    def _latest_sale_date(self) -> str:
+        return self.conn.execute("SELECT MAX(date) AS d FROM sales").fetchone()["d"]
+
+    def _weekly_by_sku(self, latest: str) -> dict[str, tuple[int, int]]:
+        """近 7 天与前 7 天销量，键为 SKU。窗口相对数据最新日算，不依赖系统时钟。"""
+        end = date.fromisoformat(latest)
+        cur_start = (end - timedelta(days=6)).isoformat()
+        prev_start = (end - timedelta(days=13)).isoformat()
+        prev_end = (end - timedelta(days=7)).isoformat()
+        rows = self.conn.execute(
+            "SELECT sku,"
+            " SUM(CASE WHEN date >= ? THEN units ELSE 0 END) AS cur,"
+            " SUM(CASE WHEN date >= ? AND date <= ? THEN units ELSE 0 END) AS prev"
+            " FROM sales GROUP BY sku",
+            (cur_start, prev_start, prev_end),
+        ).fetchall()
+        return {r["sku"]: (r["cur"], r["prev"]) for r in rows}
+
+    def overview(self) -> dict:
+        """概览页数据：全店 KPI、库存风险榜（断货优先）、高退货率清单。"""
+        latest = self._latest_sale_date()
+        start30 = (date.fromisoformat(latest) - timedelta(days=29)).isoformat()
+        agg = self.conn.execute(
+            "SELECT COALESCE(SUM(units),0) AS units, COALESCE(SUM(revenue),0) AS revenue,"
+            " COALESCE(SUM(returns),0) AS returns FROM sales WHERE date >= ?", (start30,)
+        ).fetchone()
+        rate = min(agg["returns"] / agg["units"], 1.0) if agg["units"] else 0.0
+
+        weekly = self._weekly_by_sku(latest)
+        titles = {r["sku"]: r["title"]
+                  for r in self.conn.execute("SELECT sku, title FROM products")}
+        stock = {r["sku"]: r for r in self.conn.execute("SELECT * FROM stock")}
+
+        risk = []
+        for sku, (cur, prev) in weekly.items():
+            st = stock.get(sku)
+            if st is None or cur <= 0:
+                continue
+            avg_daily = cur / 7
+            avail = st["on_hand"] - st["reserved"] + st["inbound"]
+            days = round(avail / avg_daily, 1)
+            if days < 14:
+                risk_type = "stockout"
+            elif days > 60:
+                risk_type = "overstock"
+            else:
+                continue
+            risk.append({
+                "sku": sku, "title": titles.get(sku, sku), "risk_type": risk_type,
+                "days_of_supply": days, "on_hand": st["on_hand"],
+                "reserved": st["reserved"], "inbound": st["inbound"],
+                "avg_daily_7d": round(avg_daily, 2),
+                "change_7d_pct": round((cur - prev) / prev * 100, 1) if prev else None,
+            })
+        # 断货按天数升序（先救最急的），滞销按天数降序（先清最重的）
+        risk.sort(key=lambda x: (x["risk_type"] != "stockout",
+                                 x["days_of_supply"] if x["risk_type"] == "stockout"
+                                 else -x["days_of_supply"]))
+
+        high = []
+        for r in self.conn.execute(
+            "SELECT sku, SUM(units) AS units, SUM(returns) AS returns"
+            " FROM sales WHERE date >= ? GROUP BY sku HAVING units > 0", (start30,)
+        ).fetchall():
+            hr = r["returns"] / r["units"]
+            if hr > 0.10:
+                high.append({"sku": r["sku"], "title": titles.get(r["sku"], r["sku"]),
+                             "return_rate": round(hr, 3), "units_30d": r["units"]})
+        high.sort(key=lambda x: -x["return_rate"])
+
+        return {
+            "kpis": {
+                "sku_count": self.conn.execute(
+                    "SELECT COUNT(*) AS c FROM products").fetchone()["c"],
+                "units_30d": agg["units"],
+                "revenue_30d": round(agg["revenue"], 2),
+                "return_rate_30d": round(rate, 3),
+                "latest_date": latest,
+            },
+            "risk_skus": risk,
+            "high_return": high,
+        }
+
+    def product_table(self, query: str = "", limit: int = 20, offset: int = 0) -> dict:
+        """商品明细（含库存与 30 天销售摘要），支持关键词与分页。"""
+        latest = self._latest_sale_date()
+        start30 = (date.fromisoformat(latest) - timedelta(days=29)).isoformat()
+        where, args = "", []
+        if query:
+            where = " WHERE p.title LIKE ? OR p.sku LIKE ?"
+            like = f"%{query}%"
+            args = [like, like]
+        total = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM products p" + where, args).fetchone()["c"]
+        rows = self.conn.execute(
+            "SELECT p.*, s.on_hand, s.reserved, s.inbound, s.lead_time_days,"
+            " COALESCE(sa.units,0) AS units_30d, COALESCE(sa.revenue,0) AS revenue_30d,"
+            " COALESCE(sa.returns,0) AS returns_30d"
+            " FROM products p LEFT JOIN stock s ON s.sku = p.sku"
+            " LEFT JOIN (SELECT sku, SUM(units) AS units, SUM(revenue) AS revenue,"
+            "  SUM(returns) AS returns FROM sales WHERE date >= ? GROUP BY sku) sa"
+            "  ON sa.sku = p.sku"
+            + where + " ORDER BY p.sku LIMIT ? OFFSET ?",
+            [start30] + args + [limit, offset],
+        ).fetchall()
+        weekly = self._weekly_by_sku(latest)
+        items = []
+        for r in rows:
+            cur = weekly.get(r["sku"], (0, 0))[0]
+            days = None
+            if cur > 0 and r["on_hand"] is not None:
+                avail = r["on_hand"] - r["reserved"] + r["inbound"]
+                days = round(avail / (cur / 7), 1)
+            items.append({
+                "sku": r["sku"], "title": r["title"], "category": r["category"],
+                "list_price": r["list_price"], "current_price": r["current_price"],
+                "status": r["status"], "on_hand": r["on_hand"],
+                "reserved": r["reserved"], "inbound": r["inbound"],
+                "lead_time_days": r["lead_time_days"],
+                "units_30d": r["units_30d"], "revenue_30d": round(r["revenue_30d"], 2),
+                "return_rate": round(r["returns_30d"] / r["units_30d"], 3)
+                if r["units_30d"] else 0.0,
+                "days_of_supply": days,
+            })
+        return {"total": total, "items": items}
+
+    def store_sales_trend(self, days: int = 30) -> dict:
+        """全店按日销量/营收趋势；窗口按数据最新日回推。"""
+        days = max(7, min(days, 90))
+        latest = self._latest_sale_date()
+        cutoff = (date.fromisoformat(latest) - timedelta(days=days - 1)).isoformat()
+        rows = self.conn.execute(
+            "SELECT date, SUM(units) AS units, SUM(revenue) AS revenue"
+            " FROM sales WHERE date >= ? GROUP BY date ORDER BY date", (cutoff,)
+        ).fetchall()
+        return {
+            "window_days": days,
+            "latest_date": latest,
+            "points": [{"date": r["date"], "units": r["units"],
+                        "revenue": round(r["revenue"], 2)} for r in rows],
+        }
+
     # 写侧：只落 changes 表，绝不改动 products/stock
     def stage_change(self, proposal: ChangeProposal) -> StagedChange:
         if self.get_product(proposal.sku) is None:
