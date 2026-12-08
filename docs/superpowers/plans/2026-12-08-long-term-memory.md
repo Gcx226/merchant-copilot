@@ -368,7 +368,7 @@ def test_save_memory_rejects_invalid_arguments():
     from adapters.sqlite.memory_store import SqliteMemoryStore
 
     store = SqliteMemoryStore(backend.conn)
-    short = dispatch_tool("save_memory", {"content": "  "}, backend, memory_store=store)
+    short = dispatch_tool("save_memory", {"content": "    "}, backend, memory_store=store)
     bad_cat = dispatch_tool("save_memory",
                             {"content": "主打户外用品", "category": "secret"},
                             backend, memory_store=store)
@@ -425,7 +425,7 @@ Expected: FAIL —— `save_memory` 不在注册表 / `Agent` 不接受 `memory_
 
 `core/merchant_agent/tools.py`：
 
-1. docstring 第一段改为「只有 6 个只读工具、2 个暂存提案工具与 1 个记忆写入工具进入注册表」。
+1. docstring 第一段改为「只有 5 个只读工具、2 个暂存提案工具与 1 个记忆写入工具进入注册表」。
 2. import 增加：
 
 ```python
