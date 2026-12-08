@@ -89,8 +89,6 @@ async function send(text) {
             assistant.citations.push(...(event.citations || []))
             break
           case 'memory_saved':
-            // 重复保存不再追加芯片（避免刷屏），事件本身仍会到达
-            if (event.duplicate) break
             assistant.memories.push({
               content: event.content,
               category: event.category,
