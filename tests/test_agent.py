@@ -332,3 +332,23 @@ async def test_non_policy_tools_do_not_emit_tool_result():
     agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys")
     events = await collect(agent, [], "x")
     assert "tool_result" not in [e["type"] for e in events]
+
+
+async def test_failed_search_policy_does_not_emit_tool_result():
+    """检索失败（未注入知识库 → tool_failed）不得发 tool_result：引用 chip
+    只应出现在真正拿到 passages 的那次调用上，否则前端会显示空/假的引用。"""
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "search_policy",
+                          "arguments": {"query": "价格保护期"}}]}],
+        [{"text": "知识库暂不可用"}],
+    ])
+    # 不传 knowledge：dispatch 返回 tool_failed / 知识库未初始化
+    agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys")
+    msgs = []
+    events = await collect(agent, msgs, "价格保护期多久")
+    types = [e["type"] for e in events]
+    assert "tool_call" in types
+    assert "tool_result" not in types
+    assert "turn_complete" in types
+    assert events[-1] == {"type": "turn_complete", "reason": "end_turn"}
+    assert _tool_replies(msgs)["t1"]["error"] == "tool_failed"

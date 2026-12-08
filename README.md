@@ -45,7 +45,7 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 测试：
 
 ```bash
-.venv/Scripts/python -m pytest            # 180 passed
+.venv/Scripts/python -m pytest            # 203 passed
 ```
 
 ### 切换模型
@@ -201,12 +201,14 @@ $env:MERCHANT_LLM_MODEL="deepseek-chat"
 ### 安装形态
 
 本项目按「**从仓库根目录跑源码**」交付：`pip install -e .` 这种可编辑安装即可，
-`skills/` 与 `web/` 都是相对包路径解析的（`api/deps.py` 的 `SKILLS_DIR`、
-`api/app.py` 的 `WEB_DIR`），并且**不在 wheel 的打包范围内**；同样不在包内的还有
+`skills/`、`knowledge/` 与 `web/` 都是相对包路径解析的（`api/deps.py` 的 `SKILLS_DIR` /
+`KNOWLEDGE_DIR`、`api/app.py` 的 `WEB_DIR`），并且**不在 wheel 的打包范围内**；同样不在包内的还有
 `adapters/sqlite/schema.sql`。因此把 wheel 装到别处后启动，`create_app` 在装配阶段就会失败：
-`api/app.py:35` 的 `default_backend()` 先读 `schema.sql`，缺文件直接抛 `FileNotFoundError`；
-即便补上 schema，下一步构建系统提示词（`api/app.py:37` → `system_prompt()`）也会因 `skills/`
-缺失抛 `FileNotFoundError("技能文件缺失 …")`，`api/app.py:51` 那个 `StaticFiles` 挂载根本走不到。
-若 `schema.sql` 与 `skills/` 都在而 `web/` 缺失，才会轮到静态挂载报错、`/` 打不开。
-结论不变：要部署成品包，需要把 `skills/`、`web/` 与 `adapters/sqlite/schema.sql` 一并纳入数据文件，
-并确认这几处路径解析。
+`api/app.py:37` 的 `default_backend()` 先读 `schema.sql`，缺文件直接抛 `FileNotFoundError`；
+即便补上 schema，下一步构建系统提示词（`api/app.py:39` → `system_prompt()`）也会因 `skills/`
+缺失抛 `FileNotFoundError("技能文件缺失 …")`；再往下 `api/app.py:41` 的 `default_knowledge()`
+是启动必读资产，`knowledge/` 缺失同样直接抛 `FileNotFoundError("知识库目录缺失 …")`，
+`api/app.py:63` 那个 `StaticFiles` 挂载根本走不到。
+若 `schema.sql`、`skills/` 与 `knowledge/` 都在而 `web/` 缺失，才会轮到静态挂载报错、`/` 打不开。
+结论不变：要部署成品包，需要把 `skills/`、`knowledge/`、`web/` 与
+`adapters/sqlite/schema.sql` 一并纳入数据文件，并确认这几处路径解析。
