@@ -1,10 +1,14 @@
 import json
 
+from pathlib import Path
+
 from adapters.sqlite.backend import SQLiteMerchantBackend
+from core.merchant_agent.knowledge import KnowledgeIndex
 from core.merchant_agent.tools import TOOLS, TOOL_SCHEMAS, dispatch_tool
 
 EXPECTED_TOOLS = {"list_products", "get_stock", "sales_summary",
-                  "sales_trend", "propose_price_change", "propose_promo_campaign"}
+                  "sales_trend", "propose_price_change", "propose_promo_campaign",
+                  "search_policy"}
 
 
 class SpyBackend(SQLiteMerchantBackend):
@@ -15,7 +19,7 @@ class SpyBackend(SQLiteMerchantBackend):
 def test_registry_excludes_write_effect_tools():
     assert "apply_change" not in TOOLS
     assert set(TOOLS) == EXPECTED_TOOLS
-    assert len(TOOL_SCHEMAS) == 6
+    assert len(TOOL_SCHEMAS) == 7
 
 
 def test_invalid_arguments_return_structured_error():
@@ -211,3 +215,59 @@ def test_huge_integer_literal_in_json_arguments_is_invalid_argument():
     """5000 位数字触发 int-string 上限（ValueError，非 JSONDecodeError），仍须结构化返回。"""
     r = dispatch_tool("get_stock", '{"skus": [' + "9" * 5000 + "]}", SpyBackend(":memory:"))
     assert r["error"] == "invalid_argument" and r["field"] == "arguments"
+
+
+# --- 追加：政策知识库检索工具（search_policy） ---
+
+POLICY_DOC = """# 价格保护
+
+## 保护期
+
+自签收之日起 15 天内可申请价格保护。
+"""
+
+
+def _knowledge(tmp_path):
+    (tmp_path / "a.md").write_text(POLICY_DOC, encoding="utf-8")
+    return KnowledgeIndex.build(tmp_path)
+
+
+def test_search_policy_without_knowledge_returns_structured_error():
+    r = dispatch_tool("search_policy", {"query": "价格保护"}, SpyBackend(":memory:"))
+    assert r == {"error": "tool_failed", "message": "知识库未初始化"}
+
+
+def test_search_policy_returns_passages(tmp_path):
+    index = _knowledge(tmp_path)
+    r = dispatch_tool("search_policy", {"query": "价格保护期"},
+                      SpyBackend(":memory:"), index)
+    assert r["query"] == "价格保护期"
+    first = r["passages"][0]
+    assert first["doc"] == "价格保护" and first["section"] == "保护期"
+    assert isinstance(first["score"], float) and first["score"] > 0
+    json.dumps(r, ensure_ascii=False)
+
+
+def test_search_policy_no_hit_returns_empty_list(tmp_path):
+    index = _knowledge(tmp_path)
+    r = dispatch_tool("search_policy", {"query": "量子计算机"},
+                      SpyBackend(":memory:"), index)
+    assert r["passages"] == []
+
+
+def test_search_policy_validates_arguments(tmp_path):
+    index = _knowledge(tmp_path)
+    r = dispatch_tool("search_policy", {"query": "  "}, SpyBackend(":memory:"), index)
+    assert r["error"] == "invalid_argument" and r["field"] == "query"
+    r = dispatch_tool("search_policy", {"query": "价格", "top_k": 6},
+                      SpyBackend(":memory:"), index)
+    assert r["error"] == "invalid_argument" and r["field"] == "top_k"
+
+
+def test_search_policy_truncates_long_passage_to_400_chars(tmp_path):
+    long_doc = "# 长文\n\n## 大节\n\n" + "退货规则说明。" * 100 + "\n"
+    (tmp_path / "long.md").write_text(long_doc, encoding="utf-8")
+    index = KnowledgeIndex.build(tmp_path)
+    r = dispatch_tool("search_policy", {"query": "退货"}, SpyBackend(":memory:"), index)
+    text = r["passages"][0]["text"]
+    assert len(text) == 401 and text.endswith("…")

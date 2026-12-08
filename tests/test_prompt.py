@@ -29,11 +29,11 @@ REQUIRED_SECTIONS = {
 # 技能里允许用反引号包裹的非工具标识：工具参数名、结果字段、错误码，
 # 以及后端内部方法（只允许出现在「只能暂存 / 不存在」的语境里）。
 FIELD_TOKENS = {
-    "query", "limit", "skus", "sku", "window_days", "new_price", "rationale",
-    "evidence", "budget", "duration_days", "title", "category", "list_price",
-    "current_price", "on_hand", "reserved", "inbound", "lead_time_days",
-    "units_sold", "revenue", "return_rate", "points", "date", "units",
-    "change_id", "status", "summary", "items", "missing",
+    "query", "top_k", "limit", "skus", "sku", "window_days", "new_price",
+    "rationale", "evidence", "budget", "duration_days", "title", "category",
+    "list_price", "current_price", "on_hand", "reserved", "inbound",
+    "lead_time_days", "units_sold", "revenue", "return_rate", "points", "date",
+    "units", "change_id", "status", "summary", "items", "missing",
     "error", "field", "message", "invalid_argument", "not_found", "tool_failed",
 }
 INTERNAL_TOKENS = {"stage_change", "apply_change"}
@@ -184,6 +184,13 @@ def test_pricing_never_claims_applied():
 @pytest.mark.parametrize("name", SKILL_FILES)
 def test_skills_are_not_stubs(name):
     assert len(_read(name)) >= 300
+
+
+def test_prompt_requires_policy_lookup_with_citation():
+    text = build_system_prompt(SKILLS)
+    assert "search_policy" in text
+    assert "出处" in text
+    assert "知识库没有相关规定" in text
 
 
 def test_prompt_is_compact():

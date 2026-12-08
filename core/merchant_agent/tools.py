@@ -1,6 +1,6 @@
 """工具契约层：模型可见的工具注册表、JSON Schema 与统一调度入口。
 
-安全契约是结构性的：只有 4 个只读工具与 2 个「暂存提案」工具进入注册表，
+安全契约是结构性的：只有 5 个只读工具与 2 个「暂存提案」工具进入注册表，
 `apply_change` / `reject_change` 等写生效能力不存在于本模块，
 模型没有任何调用途径。任何执行失败（参数非法、找不到、未知工具、内部异常）
 都以结构化错误 dict 返回给模型，绝不向外抛异常打断整轮对话。
@@ -13,6 +13,7 @@ from typing import Callable
 from pydantic import BaseModel, Field, ValidationError
 
 from .backend import MerchantBackend
+from .knowledge import MAX_PASSAGE_CHARS, KnowledgeIndex
 from .types import ChangeProposal, StockItem
 
 __all__ = ["TOOLS", "TOOL_SCHEMAS", "ToolSpec", "dispatch_tool"]
@@ -47,6 +48,11 @@ class PromoArgs(BaseModel):
     duration_days: int = Field(default=3, ge=1, le=30)
     rationale: str = Field(min_length=1, pattern=r"\S")
     evidence: list[str] = Field(min_length=1)
+
+
+class SearchPolicyArgs(BaseModel):
+    query: str = Field(min_length=1, pattern=r"\S")
+    top_k: int = Field(default=3, ge=1, le=5)
 
 
 @dataclass
@@ -102,6 +108,17 @@ def _sales_trend(a: SalesArgs, b: MerchantBackend) -> dict:
     return {"trend": b.sales_trend(a.sku, a.window_days).model_dump()}
 
 
+def _search_policy(a: SearchPolicyArgs, b: MerchantBackend,
+                   knowledge: KnowledgeIndex) -> dict:
+    passages = knowledge.search(a.query, a.top_k)
+    return {"query": a.query, "passages": [
+        {"doc": p.doc, "section": p.section,
+         "text": p.text if len(p.text) <= MAX_PASSAGE_CHARS
+         else p.text[:MAX_PASSAGE_CHARS] + "…",
+         "score": p.score}
+        for p in passages]}
+
+
 def _propose_price_change(a: PriceChangeArgs, b: MerchantBackend) -> dict:
     product = b.get_product(a.sku)
     if product is None:
@@ -147,6 +164,7 @@ TOOLS: dict[str, ToolSpec] = {s.name: s for s in [
     ToolSpec("sales_trend", "查询某 SKU 的逐日销量趋势。", SalesArgs, _sales_trend),
     ToolSpec("propose_price_change", "提交调价提案（不生效，需人工审批）。必须给出理由与数据证据。", PriceChangeArgs, _propose_price_change),
     ToolSpec("propose_promo_campaign", "提交促销活动提案（不生效，需人工审批）。必须给出理由与数据证据。", PromoArgs, _propose_promo_campaign),
+    ToolSpec("search_policy", "检索平台规则与政策知识库（价格保护、退换货、大促报名、违规处罚、发票）。涉及规则/政策的问题必须先查再答，并在回答中标注出处。", SearchPolicyArgs, _search_policy),
 ]}
 
 TOOL_SCHEMAS = [
@@ -156,7 +174,8 @@ TOOL_SCHEMAS = [
 ]
 
 
-def dispatch_tool(name: str, args: dict | str, backend: MerchantBackend) -> dict:
+def dispatch_tool(name: str, args: dict | str, backend: MerchantBackend,
+                  knowledge: KnowledgeIndex | None = None) -> dict:
     """校验参数并执行工具；所有失败都转成结构化错误，不向外抛异常。"""
     spec = TOOLS.get(name)
     if spec is None:
@@ -176,6 +195,10 @@ def dispatch_tool(name: str, args: dict | str, backend: MerchantBackend) -> dict
     except ValidationError as e:
         return _invalid_argument(e)
     try:
+        if name == "search_policy":
+            if knowledge is None:
+                return {"error": "tool_failed", "message": "知识库未初始化"}
+            return spec.handler(parsed, backend, knowledge)
         return spec.handler(parsed, backend)
     except LookupError as e:
         return {"error": "not_found", "message": str(e)}

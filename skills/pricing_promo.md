@@ -20,6 +20,7 @@
    - 可售 < 14 天且动销好 → 不建议降价；要收毛利就小幅涨价（≤ 20%），同时提示补货。
    - 退货率 > 10% → 先提示品质问题，不降价，降价只会放大退货。
 3. 定价格：在 [list_price × 0.7, current_price × 1.2] 区间内取值，写出目标折扣与相对现价的百分比变化（保留 2 位小数）。
+   涉及大促报名条件、价格保护、退换货规则时，先调 `search_policy` 查政策，evidence 引用「文档·章节」。
 4. 提交：调价调 `propose_price_change`（sku、new_price、rationale、evidence）；活动调 `propose_promo_campaign`（sku、budget ≤ 5000、duration_days 1–30、rationale、evidence）。rationale 一句话讲清"改什么 + 为什么现在"，evidence 每条一条事实。
 5. 提案返回后，明确告知用户"待审批"，附上 change_id 与提案摘要，并说明审批是在后台由人完成的。
 
