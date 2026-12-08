@@ -3,7 +3,8 @@
 帧格式：每个事件一帧 `data: {json}\n\n`，流末尾固定 `data: [DONE]\n\n`
 （前端据此判定「本轮真的结束了」，而不是连接意外断掉）。
 
-会话历史按 `session_id` 存在 `app.state.sessions`（进程内，本期不持久化），
+会话历史按 `session_id` 缓存在 `app.state.sessions`，每轮收尾写回
+`conversations` 表：内存缓存丢后（重启/多进程）下一轮从库里恢复，
 每个会话一份独立列表，直接交给 Agent 演进——历史只由 Agent 按 OpenAI 契约写入。
 
 两条兜底都在「一轮开始之前」做，且都不碰正在跑的那一轮：
@@ -157,7 +158,15 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
             state.turns[session_id] = stale
             return _reject_busy()
 
-    history = state.sessions.setdefault(session_id, [])
+    # 删除过的会话重新提问：墓碑只拦「删除时还在跑的那一轮」，新一轮照常重开
+    state.deleted_sessions.discard(session_id)
+    store = state.conversation_store
+    history = state.sessions.get(session_id)
+    if history is None:
+        # 内存缓存没有（服务重启/换进程）：从持久化历史恢复，模型才接得上上文
+        record = store.load(session_id) if store is not None else None
+        history = record["history"] if record is not None else []
+        state.sessions[session_id] = history
     # 上一轮可能被硬断开而没补写工具回复：开跑前把历史修成合法的 OpenAI 契约
     _repair_history(history)
 
@@ -183,6 +192,10 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
             # 正常收尾、异常收尾与「调用方主动 aclose」三条路径都走这里：
             # aclose 触发 Agent 的 finally，补齐悬空工具回复，历史才可续写。
             await gen.aclose()
+            # 补写完成后再落库：中断轮的 interrupted 占位也一并保存。
+            # 删除时的墓碑让残留的那一轮放弃写回，避免复活刚删掉的会话。
+            if store is not None and session_id not in state.deleted_sessions:
+                store.save(session_id, state.sessions.get(session_id) or [])
             # best effort：只清自己那一轮的槽位，避免误清后来者的戳。
             # 硬断开时 Starlette 不会关这个生成器，finally 不执行——交给 TTL 过期。
             if state.busy.get(session_id) == started_at:

@@ -14,8 +14,9 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from adapters.sqlite.conversation_store import SqliteConversationStore
 from adapters.sqlite.memory_store import SqliteMemoryStore
-from api import changes, chat, insights, memories
+from api import changes, chat, conversations, insights, memories
 from api.deps import default_backend, default_knowledge, default_llm, system_prompt
 
 __all__ = ["WEB_DIR", "create_app"]
@@ -46,7 +47,13 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None,
     if memory_store is None and hasattr(backend_obj, "conn"):
         memory_store = SqliteMemoryStore(backend_obj.conn)
     app.state.memory_store = memory_store
-    # 进程内会话表：session_id -> 完整 OpenAI 契约消息历史（本期不持久化）
+    # 会话历史同样落在业务库里：内存里的 sessions 只是本轮缓存，库里那份才是
+    # 重启后还能续聊的来源。非 SQLite 后端未注入时降级为「不持久化」。
+    app.state.conversation_store = (SqliteConversationStore(backend_obj.conn)
+                                    if hasattr(backend_obj, "conn") else None)
+    # 已被删除、但还有一轮在跑的会话 id：那轮收尾放弃落库，防止写回刚删的行
+    app.state.deleted_sessions: set[str] = set()
+    # 进程内会话表：session_id -> 完整 OpenAI 契约消息历史
     app.state.sessions = {}
     # session_id -> 该会话上一轮的开始时间戳（time.monotonic）。只存时间戳、不存
     # 生成器：同会话并发靠「时间戳 + TTL」判定，端点 finally 里清槽，过期即视为空闲
@@ -68,6 +75,8 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None,
     app.include_router(insights.router)
     # 记忆的读与软删：写入只走对话工具，这里不开放 POST/PUT
     app.include_router(memories.router)
+    # 会话列表：摘要 / 历史回放 / 删除；写入由 /chat 每轮收尾负责
+    app.include_router(conversations.router)
     # 后台单页必须最后挂：挂 "/" 会兜住所有未匹配路径
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app

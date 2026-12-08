@@ -41,6 +41,15 @@ export const listMemories = (limit = 50) => jsonFetch(`/api/memories?limit=${lim
 export const deleteMemory = (id) =>
   jsonFetch(`/api/memories/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
+export const listConversations = (limit = 50) =>
+  jsonFetch(`/api/conversations?limit=${limit}`)
+
+export const getConversation = (id) =>
+  jsonFetch(`/api/conversations/${encodeURIComponent(id)}`)
+
+export const deleteConversation = (id) =>
+  jsonFetch(`/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' })
+
 // POST /chat 逐帧消费 SSE：每帧 `data: {json}\n\n`，以 `data: [DONE]` 收尾。
 // 以流方式解码（stream: true），避免多字节中文被网络分块切断。
 export async function streamChat({ message, sessionId, onEvent }) {

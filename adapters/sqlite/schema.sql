@@ -59,3 +59,12 @@ CREATE TABLE IF NOT EXISTS memories (
   created_at TEXT NOT NULL,
   deleted_at TEXT
 );
+
+-- 会话列表：整份 OpenAI 契约历史按行存 JSON，标题取首条用户消息
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  history TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

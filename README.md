@@ -17,7 +17,7 @@ cp .env.example .env                       # 填入 OPENAI_API_KEY / OPENAI_BASE
   高退货率 SKU、商品明细（服务端分页搜索）；
 - **对话参谋**（`#/chat`）：与 Agent 流式对话，工具调用以 chip 展示，知识检索命中的章节
   经 `tool_result` 事件渲染成引用 chip，提案卡片内联渲染
-  （切换页面不丢会话，卡片状态与审批结果同步）；
+  （切换页面不丢会话，卡片状态与审批结果同步）；左侧「历史会话」栏可新建、切换、删除会话；
 - **审批中心**（`#/approvals`）：按状态筛选提案、展开看理由/证据/参数、通过或驳回（驳回必填原因），
   护栏拦截的违规项在弹窗内逐条列出；
 - **长期记忆**（`#/memories`）：查看模型在对话中记住的商家偏好/事实/约束，可删除；
@@ -46,7 +46,7 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 测试：
 
 ```bash
-.venv/Scripts/python -m pytest            # 229 passed
+.venv/Scripts/python -m pytest            # 245 passed
 ```
 
 ### 切换模型
@@ -83,7 +83,9 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 
 只读经营视图走独立接口（`api/insights.py`，全部 `async def` 且无 await——共享 SQLite 连接
 不能被扔进线程池并发访问）：`GET /api/overview`、`GET /api/products?q=&limit=&offset=`、
-`GET /api/sales/trend?days=`。`/chat` 与 `/changes` 契约不变。
+`GET /api/sales/trend?days=`。会话管理走 `api/conversations.py`：
+`GET /api/conversations?limit=`、`GET /api/conversations/{id}`、`DELETE /api/conversations/{id}`。
+`/chat` 与 `/changes` 契约不变。
 
 ## 前端
 
@@ -130,6 +132,20 @@ Agent 通过只读工具 `search_policy(query, top_k)` 查知识库（top_k 默�
 - 重复内容不会重复落库；模型也会被告知先看已有记忆再决定要不要写。
 - 记忆内容不参与护栏判定，不能成为绕过审批阈值的理由。
 - 想看它记了什么：打开 `#/memories`；删除后下一轮对话即不再包含该条。
+
+## 会话列表
+
+对话历史按会话落在 SQLite 的 `conversations` 表里（整份 OpenAI 契约消息存 JSON），
+**重启服务后仍可恢复**。对话页左侧「历史会话」栏展示最近 50 个会话
+（标题取首条用户提问，超过 24 字截断），可新建、切换、悬停删除。
+
+- 内存里的 `app.state.sessions` 只是缓存；每轮结束写回库，缓存丢失时从库重新载入。
+- 删除是硬删除。若删除时该会话还有一轮回复在跑，墓碑标记会阻止这轮结束时把它写回来；
+  再次用同一个会话 id 提问则重新建行。
+- 重放只还原「用户文本 + 助手文本 + 工具调用 chip」，引用与提案卡片不回放
+  （审批中心仍是提案状态的权威视图）。
+- 接口：`GET /api/conversations?limit=`（默认 50、上限 200）、
+  `GET /api/conversations/{id}`（不存在 404）、`DELETE /api/conversations/{id}`。
 
 ## 审批护栏
 
@@ -203,8 +219,8 @@ $env:MERCHANT_LLM_MODEL="deepseek-chat"
 | `core/merchant_agent/` | 领域模型、Backend 协议、工具契约、Agent 循环、审批护栏、知识检索（BM25）、长期记忆 |
 | `knowledge/` | 平台政策语料（RAG 检索源，按 `##` 分节，改文件即改知识） |
 | `skills/` | 三个技能（Markdown，运行时注入提示词） |
-| `adapters/sqlite/` | SQLite 实现与种子数据 |
-| `api/` | FastAPI 路由（对话 / 审批 / 只读经营视图 / 记忆管理）与 `/health` |
+| `adapters/sqlite/` | SQLite 实现与种子数据；`conversation_store.py` 负责会话落库 |
+| `api/` | FastAPI 路由（对话 / 审批 / 只读经营视图 / 记忆管理 / 会话列表）与 `/health` |
 | `frontend/` | 前端源码（Vue 3 + Vite + Element Plus + ECharts），`npm run build` 输出到 `web/` |
 | `web/` | 前端构建产物（已提交；后端一条 uvicorn 命令即带完整四页前端） |
 | `evals/` | 用例与指标执行器 |

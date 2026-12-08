@@ -529,6 +529,28 @@ async def test_create_app_derives_memory_store_from_sqlite_backend():
     assert app.state.memory_store.list_active() == []
 
 
+async def test_create_app_derives_conversation_store_from_sqlite_backend():
+    app = create_app(backend=SQLiteMerchantBackend(":memory:"), llm=ScriptedLLM([]))
+    assert app.state.conversation_store is not None
+    assert app.state.conversation_store.list_summaries() == []
+
+
+async def test_history_survives_restart_via_conversation_store():
+    """进程内存清空（等价于重启服务）后，同一 session_id 的下一轮仍带完整历史。"""
+    llm = ScriptedLLM([[{"text": "一"}], [{"text": "二"}]])
+    app, client = make_app(llm)
+    async with client:
+        await client.post("/chat", json={"session_id": "s", "message": "第一问"})
+        app.state.sessions.clear()  # 重启：内存缓存没了，只剩库里那份
+        await client.post("/chat", json={"session_id": "s", "message": "第二问"})
+
+    second = llm.received[1]["messages"]
+    assert [m["content"] for m in second[1:]] == ["第一问", "一", "第二问"]
+    stored = app.state.conversation_store.load("s")["history"]
+    assert [m["role"] for m in stored] == ["user", "assistant", "user", "assistant"]
+
+
+
 async def test_chat_injects_memories_per_turn():
     llm = ScriptedLLM([[{"text": "好的"}]])
     app = create_app(backend=SQLiteMerchantBackend(":memory:"), llm=llm)

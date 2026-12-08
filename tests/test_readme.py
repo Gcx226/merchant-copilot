@@ -25,3 +25,6 @@ def test_readme_covers_required_sections():
     # 长期记忆：章节必须留在正文里
     assert "长期记忆" in text
     assert "save_memory" in text
+    # 会话列表：持久化、三个接口与左栏都必须留在正文里
+    assert "会话列表" in text
+    assert "/api/conversations" in text
