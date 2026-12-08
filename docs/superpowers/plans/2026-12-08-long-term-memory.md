@@ -772,7 +772,7 @@ async def test_memory_saved_this_turn_is_injected_next_turn():
                                    json={"message": "你记得我店定位吗", "session_id": session})
         assert second.status_code == 200
     # 第二轮第一次模型调用的 system 提示词里必须已有刚写入的记忆
-    assert "我们店主打户外用品" in llm.received[2]["messages"][0]["content"]
+    assert "- [事实] 我们店主打户外用品" in llm.received[2]["messages"][0]["content"]
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
