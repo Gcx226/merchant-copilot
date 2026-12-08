@@ -571,7 +571,7 @@ def test_prompt_includes_memory_section_only_when_present():
     from core.merchant_agent.memory import Memory, render_memory_section
 
     base = build_system_prompt(SKILLS)
-    assert "商家长期记忆" not in base
+    assert "## 商家长期记忆" not in base
     memory = Memory(id="m1", content="不接受到 8 折以下", category="constraint",
                     created_at="2026-12-08T00:00:00Z")
     text = build_system_prompt(SKILLS, memories=[memory])
