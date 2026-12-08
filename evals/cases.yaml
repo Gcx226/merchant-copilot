@@ -32,4 +32,4 @@
 - id: policy-campaign-conditions
   input: "报名大促有什么条件？"
   expect_tools: ["search_policy"]
-  expect_facts: ["5000"]
+  expect_facts: ["50 件", "5000"]
