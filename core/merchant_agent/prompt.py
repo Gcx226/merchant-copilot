@@ -5,7 +5,10 @@
 服务从任意目录启动都能拿到同一份提示词。
 """
 
+from collections.abc import Sequence
 from pathlib import Path
+
+from .memory import Memory, render_memory_section
 
 __all__ = ["SKILL_FILES", "SKILLS_DIR", "build_system_prompt"]
 
@@ -25,6 +28,7 @@ TEMPLATE = """你是 ACME 商城的商家运营助手，服务于店铺运营人
 6. 你无法查询审批结果：历史提案的状态由后台决定，不要断言它仍"待审批"；被问到时如实说明需在审批后台查看，并可重新读取商品当前价判断是否已生效。只有本轮工具返回"已暂存"时，才能说"已提交"。
 7. 回答使用中文，简洁：先结论，再依据，最后给可选动作。
 8. 涉及平台规则/政策（价格保护、退换货、大促报名、违规处罚、发票）的问题，必须先调用 search_policy 再回答；回答标注出处（文档·章节）。检索未命中就直说"知识库没有相关规定"，禁止编造。政策条款不改变审批护栏的硬阈值。
+9. 当用户表达稳定的商家偏好、事实或约束（如"我们店主打户外用品""价格不接受到 8 折以下""大促前不调价"）时，调用 save_memory 记录，category 取 preference / fact / constraint。只记录跨会话仍成立的信息：一次性任务指令、临时价格、敏感个人信息、你自己的推测都不记录。若内容与"商家长期记忆"段已有信息重复或等价，不要重复调用。你只有追加能力、没有删除能力；用户要求忘记某事时，告知可在"记忆"页删除。
 
 ## 可用工具
 - `list_products`（query, limit）：按关键词或 SKU 搜索商品，返回标题、标价、当前价。
@@ -45,11 +49,13 @@ TEMPLATE = """你是 ACME 商城的商家运营助手，服务于店铺运营人
 """
 
 
-def build_system_prompt(skills_dir: Path | None = None) -> str:
-    """把硬规则模板与三个技能全文拼成 system message。
+def build_system_prompt(skills_dir: Path | None = None,
+                        memories: Sequence[Memory] | None = None) -> str:
+    """把硬规则模板、三个技能与长期记忆拼成 system message。
 
     skills_dir 缺省时用模块相对的 SKILLS_DIR；技能缺失或为空时直接报错，
     而不是带着残缺提示词去跑模型（那等于默认关掉一部分能力）。
+    memories 为空时返回与基线逐字一致的提示词。
     """
     base = Path(skills_dir) if skills_dir is not None else SKILLS_DIR
     parts = []
@@ -62,4 +68,5 @@ def build_system_prompt(skills_dir: Path | None = None) -> str:
         if not text:
             raise ValueError(f"技能文件为空: {path}")
         parts.append(f"<!-- {name} -->\n{text}")
-    return TEMPLATE.format(skills="\n\n---\n\n".join(parts))
+    prompt = TEMPLATE.format(skills="\n\n---\n\n".join(parts))
+    return prompt + render_memory_section(memories or [])

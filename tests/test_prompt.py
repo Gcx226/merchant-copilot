@@ -215,3 +215,23 @@ def test_blank_skill_file_raises(tmp_path):
         (tmp_path / name).write_text("   \n", encoding="utf-8")
     with pytest.raises(ValueError):
         build_system_prompt(tmp_path)
+
+
+def test_prompt_includes_memory_section_only_when_present():
+    from core.merchant_agent.memory import Memory, render_memory_section
+
+    base = build_system_prompt(SKILLS)
+    # 规则 9 原文里就引用了"商家长期记忆"段名，故这里钉渲染段的标题标记。
+    assert "## 商家长期记忆" not in base
+    memory = Memory(id="m1", content="不接受到 8 折以下", category="constraint",
+                    created_at="2026-12-08T00:00:00Z")
+    text = build_system_prompt(SKILLS, memories=[memory])
+    assert text == base + render_memory_section([memory])
+    assert "[约束] 不接受到 8 折以下" in text
+
+
+def test_prompt_has_memory_rule():
+    text = build_system_prompt(SKILLS)
+    assert "save_memory" in text
+    assert "只有追加能力" in text
+    assert "一次性任务指令" in text
