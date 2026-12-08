@@ -51,3 +51,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  content TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'fact',
+  created_at TEXT NOT NULL,
+  deleted_at TEXT
+);
