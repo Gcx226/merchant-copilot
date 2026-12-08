@@ -56,7 +56,8 @@ async function send(text) {
   if (!message || busy.value) return
   messages.value.push({ role: 'user', text: message })
   const assistant = {
-    role: 'assistant', text: '', tools: [], proposals: [], error: '', done: false,
+    role: 'assistant', text: '', tools: [], proposals: [], citations: [],
+    error: '', done: false,
   }
   messages.value.push(assistant)
   input.value = ''
@@ -81,6 +82,9 @@ async function send(text) {
             break
           case 'change_proposal':
             assistant.proposals.push(event.change || {})
+            break
+          case 'tool_result':
+            assistant.citations.push(...(event.citations || []))
             break
           case 'error':
             assistant.error = event.message || '模型调用失败'
@@ -151,6 +155,11 @@ onActivated(syncProposals)
               <div v-if="m.tools.length" class="tool-strip">
                 <span v-for="(tool, i) in m.tools" :key="i" class="tool-chip">
                   <b>{{ tool.name }}</b> {{ toolArgText(tool) }}
+                </span>
+              </div>
+              <div v-if="m.citations.length" class="cite-strip">
+                <span v-for="(c, i) in m.citations" :key="i" class="cite-chip">
+                  {{ c.doc }} · {{ c.section }}
                 </span>
               </div>
               <div v-if="m.done && m.text" class="md" v-html="renderMd(m.text)"></div>

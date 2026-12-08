@@ -57,6 +57,9 @@ async def test_bundle_wires_chat_approval_and_insight_endpoints():
         text = (await client.get(script)).text
     for endpoint in ("/chat", "/changes", "/api/overview", "/api/sales/trend"):
         assert endpoint in text, endpoint
+    # RAG：引用事件类型与引用 chip 样式类都必须出现在产物里
+    assert "tool_result" in text
+    assert "cite-chip" in text
 
 
 async def test_health_endpoint_reports_ok():

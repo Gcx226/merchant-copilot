@@ -309,6 +309,22 @@ body {
   font-weight: 600;
 }
 
+.cite-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.cite-chip {
+  font-size: 12px;
+  color: #6d4bd8;
+  background: #f3efff;
+  border: 1px solid #e4dbff;
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
 .msg-error {
   margin-top: 8px;
 }
