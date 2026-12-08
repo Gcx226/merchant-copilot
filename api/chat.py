@@ -36,6 +36,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from core.merchant_agent.agent import Agent
+from core.merchant_agent.memory import MAX_MEMORIES, render_memory_section
 
 __all__ = ["BUSY_MESSAGE", "BUSY_TTL_SECONDS", "DONE_FRAME", "ChatRequest", "router"]
 
@@ -160,8 +161,12 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
     # 上一轮可能被硬断开而没补写工具回复：开跑前把历史修成合法的 OpenAI 契约
     _repair_history(history)
 
-    agent = Agent(state.backend, state.llm, state.system_prompt,
-                  knowledge=state.knowledge)
+    # 每轮现读：本轮 save_memory 写入的条目，下一轮就出现在提示词里
+    memories = (state.memory_store.list_active(MAX_MEMORIES)
+                if state.memory_store is not None else [])
+    agent = Agent(state.backend, state.llm,
+                  state.system_prompt + render_memory_section(memories),
+                  knowledge=state.knowledge, memory_store=state.memory_store)
     gen = agent.stream_turn(history, req.message)
 
     async def generate():

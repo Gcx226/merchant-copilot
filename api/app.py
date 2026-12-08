@@ -14,7 +14,8 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from api import changes, chat, insights
+from adapters.sqlite.memory_store import SqliteMemoryStore
+from api import changes, chat, insights, memories
 from api.deps import default_backend, default_knowledge, default_llm, system_prompt
 
 __all__ = ["WEB_DIR", "create_app"]
@@ -26,7 +27,7 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
 def create_app(backend=None, llm=None, *, prompt: str | None = None,
-               knowledge=None) -> FastAPI:
+               knowledge=None, memory_store=None) -> FastAPI:
     """装配 FastAPI 应用。
 
     显式入参优先于环境变量默认值；默认后端在构造时即建表并幂等播种
@@ -34,11 +35,17 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None,
     `knowledge` 同理：不注入就构建仓库 `knowledge/`（纯本地、离线毫秒级）。
     """
     app = FastAPI(title="merchant-copilot")
-    app.state.backend = backend if backend is not None else default_backend()
+    backend_obj = backend if backend is not None else default_backend()
+    app.state.backend = backend_obj
     app.state.llm = llm if llm is not None else default_llm()
     app.state.system_prompt = prompt if prompt is not None else system_prompt()
     # 检索索引只读且确定性：整个进程共用一份，按会话各建一份纯属浪费
     app.state.knowledge = knowledge if knowledge is not None else default_knowledge()
+    # 记忆与业务数据共用同一条 SQLite 连接；非 SQLite 后端需显式注入，
+    # 否则记忆降级为「未初始化」（工具报错、列表为空、删除 404）
+    if memory_store is None and hasattr(backend_obj, "conn"):
+        memory_store = SqliteMemoryStore(backend_obj.conn)
+    app.state.memory_store = memory_store
     # 进程内会话表：session_id -> 完整 OpenAI 契约消息历史（本期不持久化）
     app.state.sessions = {}
     # session_id -> 该会话上一轮的开始时间戳（time.monotonic）。只存时间戳、不存
@@ -59,6 +66,8 @@ def create_app(backend=None, llm=None, *, prompt: str | None = None,
     app.include_router(changes.router)
     # 只读经营视图：概览页的 KPI / 商品 / 趋势，全部为纯查询
     app.include_router(insights.router)
+    # 记忆的读与软删：写入只走对话工具，这里不开放 POST/PUT
+    app.include_router(memories.router)
     # 后台单页必须最后挂：挂 "/" 会兜住所有未匹配路径
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app

@@ -521,3 +521,44 @@ async def test_create_app_wires_injected_dependencies():
     assert "不得虚构" in app.state.system_prompt
     assert app.state.sessions == {}
     assert app.state.busy == {}
+
+
+async def test_create_app_derives_memory_store_from_sqlite_backend():
+    app = create_app(backend=SQLiteMerchantBackend(":memory:"), llm=ScriptedLLM([]))
+    assert app.state.memory_store is not None
+    assert app.state.memory_store.list_active() == []
+
+
+async def test_chat_injects_memories_per_turn():
+    llm = ScriptedLLM([[{"text": "好的"}]])
+    app = create_app(backend=SQLiteMerchantBackend(":memory:"), llm=llm)
+    app.state.memory_store.save("不接受到 8 折以下", "constraint")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://test") as client:
+        r = await client.post("/chat", json={"message": "你好"})
+        assert r.status_code == 200
+    system = llm.received[0]["messages"][0]
+    assert system["role"] == "system"
+    assert "## 商家长期记忆" in system["content"]
+    assert "[约束] 不接受到 8 折以下" in system["content"]
+
+
+async def test_memory_saved_this_turn_is_injected_next_turn():
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "save_memory",
+                          "arguments": {"content": "我们店主打户外用品",
+                                        "category": "fact"}}]}],
+        [{"text": "记住了"}],
+        [{"text": "记得"}],
+    ])
+    app = create_app(backend=SQLiteMerchantBackend(":memory:"), llm=llm)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://test") as client:
+        first = await client.post("/chat", json={"message": "我们店主打户外用品"})
+        assert first.status_code == 200
+        session = app.state.sessions and next(iter(app.state.sessions))
+        second = await client.post("/chat",
+                                   json={"message": "你记得我店定位吗", "session_id": session})
+        assert second.status_code == 200
+    # 第二轮第一次模型调用的 system 提示词里必须已有刚写入的记忆
+    assert "我们店主打户外用品" in llm.received[2]["messages"][0]["content"]
