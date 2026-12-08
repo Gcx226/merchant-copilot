@@ -160,7 +160,8 @@ async def chat(req: ChatRequest, request: Request) -> StreamingResponse:
     # 上一轮可能被硬断开而没补写工具回复：开跑前把历史修成合法的 OpenAI 契约
     _repair_history(history)
 
-    agent = Agent(state.backend, state.llm, state.system_prompt)
+    agent = Agent(state.backend, state.llm, state.system_prompt,
+                  knowledge=state.knowledge)
     gen = agent.stream_turn(history, req.message)
 
     async def generate():

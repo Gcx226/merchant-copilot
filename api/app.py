@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from api import changes, chat, insights
-from api.deps import default_backend, default_llm, system_prompt
+from api.deps import default_backend, default_knowledge, default_llm, system_prompt
 
 __all__ = ["WEB_DIR", "create_app"]
 
@@ -25,16 +25,20 @@ __all__ = ["WEB_DIR", "create_app"]
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
-def create_app(backend=None, llm=None, *, prompt: str | None = None) -> FastAPI:
+def create_app(backend=None, llm=None, *, prompt: str | None = None,
+               knowledge=None) -> FastAPI:
     """装配 FastAPI 应用。
 
     显式入参优先于环境变量默认值；默认后端在构造时即建表并幂等播种
     （`SQLiteMerchantBackend.__init__`），故注册表里不需要额外的启动钩子。
+    `knowledge` 同理：不注入就构建仓库 `knowledge/`（纯本地、离线毫秒级）。
     """
     app = FastAPI(title="merchant-copilot")
     app.state.backend = backend if backend is not None else default_backend()
     app.state.llm = llm if llm is not None else default_llm()
     app.state.system_prompt = prompt if prompt is not None else system_prompt()
+    # 检索索引只读且确定性：整个进程共用一份，按会话各建一份纯属浪费
+    app.state.knowledge = knowledge if knowledge is not None else default_knowledge()
     # 进程内会话表：session_id -> 完整 OpenAI 契约消息历史（本期不持久化）
     app.state.sessions = {}
     # session_id -> 该会话上一轮的开始时间戳（time.monotonic）。只存时间戳、不存

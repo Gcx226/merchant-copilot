@@ -3,6 +3,7 @@ from datetime import datetime
 
 from adapters.sqlite.backend import SQLiteMerchantBackend
 from core.merchant_agent.agent import Agent
+from core.merchant_agent.knowledge import KnowledgeIndex
 from tests.fakes import ScriptedLLM
 
 
@@ -296,3 +297,38 @@ async def test_cancel_at_change_proposal_keeps_real_result_in_history():
     assert "error" not in reply
     # 取消不该引发重复暂存：库里恰好一条，且就是历史里那条
     assert [c.id for c in backend.list_changes()] == [proposed["change_id"]]
+
+
+# --- 追加：知识库注入与 tool_result 事件（只对 search_policy 发引用） ---
+
+
+async def test_search_policy_emits_tool_result_with_citations(tmp_path):
+    (tmp_path / "a.md").write_text(
+        "# 价格保护\n\n## 保护期\n\n自签收之日起 15 天内可申请价格保护。\n",
+        encoding="utf-8")
+    index = KnowledgeIndex.build(tmp_path)
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "search_policy",
+                          "arguments": {"query": "价格保护期"}}]}],
+        [{"text": "价格保护期为 15 天（《价格保护》·保护期）"}],
+    ])
+    agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys", knowledge=index)
+    msgs = []
+    events = await collect(agent, msgs, "价格保护期多久")
+    assert [e["type"] for e in events] == [
+        "tool_call", "tool_result", "text_delta", "turn_complete"]
+    assert events[1] == {"type": "tool_result", "name": "search_policy",
+                         "citations": [{"doc": "价格保护", "section": "保护期"}]}
+    tool_msg = [m for m in msgs if m["role"] == "tool"][0]
+    assert json.loads(tool_msg["content"])["passages"][0]["section"] == "保护期"
+
+
+async def test_non_policy_tools_do_not_emit_tool_result():
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "get_stock",
+                          "arguments": {"skus": ["SKU-012"]}}]}],
+        [{"text": "ok"}],
+    ])
+    agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys")
+    events = await collect(agent, [], "x")
+    assert "tool_result" not in [e["type"] for e in events]

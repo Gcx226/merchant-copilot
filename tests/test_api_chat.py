@@ -481,12 +481,43 @@ async def test_stale_turn_is_closed_before_repair_so_placeholder_appears_once():
     assert all(json.loads(m["content"])["error"] == "interrupted" for m in replies)
 
 
+async def test_chat_streams_tool_result_for_policy_search():
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "search_policy",
+                          "arguments": {"query": "价格保护期"}}]}],
+        [{"text": "价格保护期为 15 天"}],
+    ])
+    app, client = make_app(llm)
+    async with client:
+        resp = await client.post("/chat", json={"session_id": "k", "message": "价格保护期多久"})
+
+    events = sse_events(resp.text)
+    assert [e["type"] for e in events] == [
+        "session", "tool_call", "tool_result", "text_delta", "turn_complete"]
+    # 真实语料下 top_k=3 会命中同文档的多节：事件只带标题、条数与工具结果一致，
+    # 且最相关的那条排在首位（spec 的检索顺序即引用顺序）。
+    citations = events[2]["citations"]
+    assert events[2]["type"] == "tool_result" and events[2]["name"] == "search_policy"
+    assert citations[0] == {"doc": "价格保护", "section": "保护期"}
+    history = app.state.sessions["k"]
+    assert [m["role"] for m in history] == ["user", "assistant", "tool", "assistant"]
+    tool_msg = [m for m in history if m["role"] == "tool"][0]
+    passages = json.loads(tool_msg["content"])["passages"]
+    assert citations == [{"doc": p["doc"], "section": p["section"]} for p in passages]
+
+
 async def test_create_app_wires_injected_dependencies():
+    from pathlib import Path
+
+    from core.merchant_agent.knowledge import KnowledgeIndex
+
     llm = ScriptedLLM([])
     backend = SQLiteMerchantBackend(":memory:")
-    app = create_app(backend=backend, llm=llm)
+    knowledge = KnowledgeIndex.build(Path(__file__).parent.parent / "knowledge")
+    app = create_app(backend=backend, llm=llm, knowledge=knowledge)
     assert app.state.backend is backend
     assert app.state.llm is llm
-    assert "不得虚构" in app.state.system_prompt  # 技能与硬规则确实注入
+    assert app.state.knowledge is knowledge
+    assert "不得虚构" in app.state.system_prompt
     assert app.state.sessions == {}
     assert app.state.busy == {}

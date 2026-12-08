@@ -6,20 +6,26 @@
 - `MERCHANT_DB_PATH`：SQLite 文件路径，缺省 `merchant.db`（相对进程 CWD）；
 - `MERCHANT_LLM_MODEL` / `OPENAI_API_KEY` / `OPENAI_BASE_URL`：见
   `core.merchant_agent.llm.OpenAIChatClient`（构造不要求环境变量就绪）。
+
+知识库是例外：`default_knowledge()` 恒读仓库内 `knowledge/`，不读环境变量、
+也不落任何文件——纯本地 BM25，离线毫秒级构建，故未注入 `knowledge` 的调用方
+（含 API 测试）直接用它即可，不违反「测试不碰网络与文件副产物」的前提。
 """
 
 import os
 from pathlib import Path
 
 from adapters.sqlite.backend import SQLiteMerchantBackend
+from core.merchant_agent.knowledge import KnowledgeIndex
 from core.merchant_agent.llm import OpenAIChatClient
 from core.merchant_agent.prompt import build_system_prompt
 
-__all__ = ["DEFAULT_DB_PATH", "ROOT", "SKILLS_DIR", "default_backend", "default_llm",
-           "system_prompt"]
+__all__ = ["DEFAULT_DB_PATH", "KNOWLEDGE_DIR", "ROOT", "SKILLS_DIR", "default_backend",
+           "default_knowledge", "default_llm", "system_prompt"]
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = ROOT / "skills"
+KNOWLEDGE_DIR = ROOT / "knowledge"
 
 DEFAULT_DB_PATH = "merchant.db"
 
@@ -35,6 +41,10 @@ def default_backend() -> SQLiteMerchantBackend:
 
 def default_llm() -> OpenAIChatClient:
     return OpenAIChatClient()
+
+
+def default_knowledge() -> KnowledgeIndex:
+    return KnowledgeIndex.build(KNOWLEDGE_DIR)
 
 
 def system_prompt() -> str:
