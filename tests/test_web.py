@@ -60,6 +60,9 @@ async def test_bundle_wires_chat_approval_and_insight_endpoints():
     # RAG：引用事件类型与引用 chip 样式类都必须出现在产物里
     assert "tool_result" in text
     assert "cite-chip" in text
+    # 长期记忆：SSE 事件名与记忆页接口都必须出现在产物里
+    assert "memory_saved" in text
+    assert "/api/memories" in text
 
 
 async def test_health_endpoint_reports_ok():

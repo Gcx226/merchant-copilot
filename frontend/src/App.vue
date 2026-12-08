@@ -8,6 +8,7 @@ const menus = [
   { path: '/', label: '经营概览', icon: 'DataBoard' },
   { path: '/chat', label: '对话参谋', icon: 'ChatDotRound' },
   { path: '/approvals', label: '审批中心', icon: 'Checked' },
+  { path: '/memories', label: '长期记忆', icon: 'Collection' },
 ]
 
 const title = computed(() => route.meta.title || '经营概览')

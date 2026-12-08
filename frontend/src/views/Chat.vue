@@ -22,6 +22,8 @@ const suggestions = [
   'SKU-006 库存太高，给一个降价方案（提案，需审批）',
 ]
 
+const memoryLabels = { preference: '偏好', fact: '事实', constraint: '约束' }
+
 function renderMd(text) {
   return DOMPurify.sanitize(marked.parse(text || ''))
 }
@@ -57,7 +59,7 @@ async function send(text) {
   messages.value.push({ role: 'user', text: message })
   const assistant = {
     role: 'assistant', text: '', tools: [], proposals: [], citations: [],
-    error: '', done: false,
+    memories: [], error: '', done: false,
   }
   messages.value.push(assistant)
   input.value = ''
@@ -85,6 +87,15 @@ async function send(text) {
             break
           case 'tool_result':
             assistant.citations.push(...(event.citations || []))
+            break
+          case 'memory_saved':
+            // 重复保存不再追加芯片（避免刷屏），事件本身仍会到达
+            if (event.duplicate) break
+            assistant.memories.push({
+              content: event.content,
+              category: event.category,
+              duplicate: event.duplicate,
+            })
             break
           case 'error':
             assistant.error = event.message || '模型调用失败'
@@ -160,6 +171,13 @@ onActivated(syncProposals)
               <div v-if="m.citations.length" class="cite-strip">
                 <span v-for="(c, i) in m.citations" :key="i" class="cite-chip">
                   {{ c.doc }} · {{ c.section }}
+                </span>
+              </div>
+              <div v-if="m.memories.length" class="memory-strip">
+                <span v-for="(mem, i) in m.memories" :key="i" class="memory-chip">
+                  {{ mem.duplicate
+                    ? '已存在，无需重复记录'
+                    : `已记住：[${memoryLabels[mem.category] || mem.category}] ${mem.content}` }}
                 </span>
               </div>
               <div v-if="m.done && m.text" class="md" v-html="renderMd(m.text)"></div>

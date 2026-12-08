@@ -2,6 +2,7 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 
 import Approvals from './views/Approvals.vue'
 import Chat from './views/Chat.vue'
+import Memories from './views/Memories.vue'
 import Overview from './views/Overview.vue'
 
 // hash 路由：FastAPI 的 StaticFiles 只兜住 `/`，hash 方式不需要服务端做 SPA 回退
@@ -25,6 +26,12 @@ const router = createRouter({
       name: 'approvals',
       component: Approvals,
       meta: { title: '审批中心', subtitle: '待审批提案在此决策，护栏按审批时刻的数据重新校验' },
+    },
+    {
+      path: '/memories',
+      name: 'memories',
+      component: Memories,
+      meta: { title: '长期记忆', subtitle: '模型记住的商家偏好与事实，可随时删除' },
     },
   ],
 })

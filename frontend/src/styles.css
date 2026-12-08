@@ -325,6 +325,23 @@ body {
   padding: 2px 10px;
 }
 
+/* ── 长期记忆 ── */
+.memory-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.memory-chip {
+  font-size: 12px;
+  color: #1f7a4d;
+  background: #eaf7ef;
+  border: 1px solid #cdebd8;
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
 .msg-error {
   margin-top: 8px;
 }
