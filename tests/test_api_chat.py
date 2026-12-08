@@ -562,3 +562,6 @@ async def test_memory_saved_this_turn_is_injected_next_turn():
         assert second.status_code == 200
     # 第二轮第一次模型调用的 system 提示词里必须已有刚写入的记忆
     assert "我们店主打户外用品" in llm.received[2]["messages"][0]["content"]
+    # 上面那句会被提示词的示例句误满足（规则 9 就举了同一个例子），故再钉渲染行：
+    # 只有真的把库里那条记忆渲染进提示词，才会带类别标签前缀
+    assert "- [事实] 我们店主打户外用品" in llm.received[2]["messages"][0]["content"]
