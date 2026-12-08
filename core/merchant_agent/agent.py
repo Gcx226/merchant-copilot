@@ -64,7 +64,7 @@ class Agent:
         """执行单条工具调用；连措辞外的意外异常也转成结构化错误，绝不打断整轮。"""
         try:
             return dispatch_tool(call["name"], call["arguments"], self.backend,
-                                 self.knowledge, self.memory_store)
+                                 knowledge=self.knowledge, memory_store=self.memory_store)
         except Exception as e:  # dispatch_tool 已吞掉全部预期异常，这里是最后一道兜底
             return {"error": "tool_failed", "message": f"{type(e).__name__}: {e}"}
 

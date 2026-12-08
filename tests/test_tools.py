@@ -308,7 +308,7 @@ def test_save_memory_rejects_invalid_arguments():
     from adapters.sqlite.memory_store import SqliteMemoryStore
 
     store = SqliteMemoryStore(backend.conn)
-    short = dispatch_tool("save_memory", {"content": "  "}, backend, memory_store=store)
+    short = dispatch_tool("save_memory", {"content": "    "}, backend, memory_store=store)
     bad_cat = dispatch_tool("save_memory",
                             {"content": "主打户外用品", "category": "secret"},
                             backend, memory_store=store)
