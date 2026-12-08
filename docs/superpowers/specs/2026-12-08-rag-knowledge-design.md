@@ -224,7 +224,7 @@ def default_knowledge() -> KnowledgeIndex: ...
 | Agent 事件 | Agent 剧本测试（补） | 模型调 search_policy → 结果回灌 → 最终回答；`tool_result` 帧在 `tool_call` 之后 |
 | SSE 契约 | `tests/test_api_chat.py`（补） | 流中出现 `tool_result` 帧；既有帧不变 |
 | Web 契约 | `tests/test_web.py`（补） | bundle 含 `search_policy` |
-| Eval | `evals/cases.yaml`（补 2 条） | 政策问答：expect_tools 含 search_policy，expect_facts 命中政策术语；无命中如实说明 |
+| Eval | `evals/cases.yaml`（补 2 条） | 政策问答：expect_tools 含 search_policy，expect_facts 命中政策术语；无命中如实说明（人工浏览器验收，见 §12.1） |
 | README | `tests/test_readme.py`（补） | "知识库"章节存在、`knowledge/` 目录行存在 |
 
 ## 12. 验收口径
@@ -233,7 +233,7 @@ def default_knowledge() -> KnowledgeIndex: ...
 2. 真实模型浏览器三条演示问法全部达标：
    - "价格保护期几天" → 工具 chip → 回答带 `文档·章节` 出处 → 引用 chip 出现；
    - "报名大促有什么条件" → 先 `search_policy` 再给条件清单；
-   - "退货超过 100 次怎么处理"（知识库无此内容）→ 如实说没有相关规定，不编造。
+   - "退货超过 100 次怎么处理"（知识库无此内容；人工实际验证问法为"海外仓关税"，退货类问题会弱命中"退货率异常"，不适合作无命中样例）→ 如实说没有相关规定，不编造。
 3. 新增一篇 md 到 `knowledge/` 后重启即可检索，无需改代码。
 4. 既有演示路径不回归：提案 → 审批 → 护栏拦截链路与三个页面照常。
 

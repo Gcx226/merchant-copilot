@@ -45,7 +45,7 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 测试：
 
 ```bash
-.venv/Scripts/python -m pytest            # 203 passed
+.venv/Scripts/python -m pytest            # 204 passed
 ```
 
 ### 切换模型
