@@ -11,7 +11,7 @@ cp .env.example .env                       # 填入 OPENAI_API_KEY / OPENAI_BASE
 .venv/Scripts/python -m uvicorn api.app:create_app --factory --reload --port 8000 --env-file .env
 ```
 
-打开 http://localhost:8000 使用后台，三个页面：
+打开 http://localhost:8000 使用后台，四个页面：
 
 - **经营概览**（`#/`）：KPI 卡、30 天销量/营收趋势、库存风险榜（断货 < 14 天 / 滞销 > 60 天）、
   高退货率 SKU、商品明细（服务端分页搜索）；
@@ -19,7 +19,8 @@ cp .env.example .env                       # 填入 OPENAI_API_KEY / OPENAI_BASE
   经 `tool_result` 事件渲染成引用 chip，提案卡片内联渲染
   （切换页面不丢会话，卡片状态与审批结果同步）；
 - **审批中心**（`#/approvals`）：按状态筛选提案、展开看理由/证据/参数、通过或驳回（驳回必填原因），
-  护栏拦截的违规项在弹窗内逐条列出。
+  护栏拦截的违规项在弹窗内逐条列出；
+- **长期记忆**（`#/memories`）：查看模型在对话中记住的商家偏好/事实/约束，可删除；
 
 `--env-file .env` 不能省：代码只用 `os.getenv` 读环境（`core/merchant_agent/llm.py`、`api/deps.py`），
 **没有任何自动加载 `.env` 的逻辑**；`uvicorn[standard]` 自带 python-dotenv，靠这个开关把文件喂给进程。
@@ -45,7 +46,7 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 测试：
 
 ```bash
-.venv/Scripts/python -m pytest            # 204 passed
+.venv/Scripts/python -m pytest            # 229 passed
 ```
 
 ### 切换模型
@@ -68,9 +69,10 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
 ```
 浏览器 ──POST /chat──▶ FastAPI ──▶ Agent(自研 ReAct 循环)
                                      │  ├─ tools.dispatch_tool ──▶ Backend 只读查询
+                                     │  ├─ save_memory ──▶ memories(软状态，人工可删)
                                      │  └─ propose_* ──▶ Backend.stage_change ──▶ changes(pending)
                                      ▼
-                               SSE 事件流（text_delta / tool_call / tool_result / change_proposal / turn_complete）
+                               SSE 事件流（text_delta / tool_call / tool_result / change_proposal / memory_saved / turn_complete）
 浏览器 ──POST /changes/{id}/approve──▶ 护栏 ──▶ Backend.apply_change ──▶ audit_log
 ```
 
@@ -116,6 +118,18 @@ Agent 通过只读工具 `search_policy(query, top_k)` 查知识库（top_k 默�
 
 新增知识：往 `knowledge/` 放一个带 `# 标题` + `## 章节` 的 Markdown，重启即生效，
 不用改代码。注意：知识库只影响"怎么说、能不能报名"，**不改变审批护栏的硬阈值**。
+
+## 长期记忆
+
+对话中模型判断用户透露了**稳定的商家偏好 / 事实 / 约束**（如「我们店主打户外用品」
+「价格不接受到 8 折以下」）时，会调用 `save_memory` 写入本地 `memories` 表；
+之后每轮对话自动带上最近 20 条 / 800 字的记忆段，**重启服务仍然有效**。
+
+- 记忆写入不经过审批（它是软状态，不改变商品与价格）；但模型**没有删除工具**，
+  只能在「长期记忆」页人工删除（软删除留痕）。
+- 重复内容不会重复落库；模型也会被告知先看已有记忆再决定要不要写。
+- 记忆内容不参与护栏判定，不能成为绕过审批阈值的理由。
+- 想看它记了什么：打开 `#/memories`；删除后下一轮对话即不再包含该条。
 
 ## 审批护栏
 
@@ -186,13 +200,13 @@ $env:MERCHANT_LLM_MODEL="deepseek-chat"
 
 | 路径 | 职责 |
 |---|---|
-| `core/merchant_agent/` | 领域模型、Backend 协议、工具契约、Agent 循环、审批护栏、知识检索（BM25） |
+| `core/merchant_agent/` | 领域模型、Backend 协议、工具契约、Agent 循环、审批护栏、知识检索（BM25）、长期记忆 |
 | `knowledge/` | 平台政策语料（RAG 检索源，按 `##` 分节，改文件即改知识） |
 | `skills/` | 三个技能（Markdown，运行时注入提示词） |
 | `adapters/sqlite/` | SQLite 实现与种子数据 |
-| `api/` | FastAPI 路由（对话 / 审批 / 只读经营视图）与 `/health` |
+| `api/` | FastAPI 路由（对话 / 审批 / 只读经营视图 / 记忆管理）与 `/health` |
 | `frontend/` | 前端源码（Vue 3 + Vite + Element Plus + ECharts），`npm run build` 输出到 `web/` |
-| `web/` | 前端构建产物（已提交；后端一条 uvicorn 命令即带完整三页前端） |
+| `web/` | 前端构建产物（已提交；后端一条 uvicorn 命令即带完整四页前端） |
 | `evals/` | 用例与指标执行器 |
 | `tests/` | pytest 套件：单元、API、eval、Web 页与 README 契约（`:memory:` 库 + 脚本化 LLM） |
 | `docs/` | 设计文档与实施计划 |

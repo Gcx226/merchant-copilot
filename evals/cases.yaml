@@ -33,3 +33,7 @@
   input: "报名大促有什么条件？"
   expect_tools: ["search_policy"]
   expect_facts: ["50 件", "5000"]
+- id: memory-save-preference
+  input: "我们店主打户外用品，价格不接受到 8 折以下，记住这个"
+  expect_tools: ["save_memory"]
+  expect_facts: []

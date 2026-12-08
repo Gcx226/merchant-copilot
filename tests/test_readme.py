@@ -22,3 +22,6 @@ def test_readme_covers_required_sections():
     # RAG：知识库章节与目录行必须留在正文里
     assert "知识库" in text
     assert "knowledge/" in text
+    # 长期记忆：章节必须留在正文里
+    assert "长期记忆" in text
+    assert "save_memory" in text
