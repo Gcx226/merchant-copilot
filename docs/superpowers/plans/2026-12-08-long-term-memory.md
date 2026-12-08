@@ -284,12 +284,12 @@ CREATE TABLE IF NOT EXISTS memories (
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.venv/Scripts/python -m pytest tests/test_memory.py -q`
-Expected: 11 passed。
+Expected: 10 passed。
 
 - [ ] **Step 5: 跑全量套件**
 
 Run: `.venv/Scripts/python -m pytest -q`
-Expected: 既有 204 + 11 = 215 passed（新增表不影响旧测试）。
+Expected: 既有 204 + 10 = 214 passed（新增表不影响旧测试）。
 
 - [ ] **Step 6: 提交**
 
@@ -541,7 +541,7 @@ Expected: 全部 passed（含既有提示词契约：每个注册工具都出现
 - [ ] **Step 5: 跑全量套件**
 
 Run: `.venv/Scripts/python -m pytest -q`
-Expected: 215 + 6 = 221 passed。
+Expected: 214 + 6 = 220 passed。
 
 - [ ] **Step 6: 提交**
 
@@ -643,7 +643,7 @@ Expected: passed（含 `< 6000` 压缩性检查）。
 - [ ] **Step 5: 跑全量套件**
 
 Run: `.venv/Scripts/python -m pytest -q`
-Expected: 223 passed。
+Expected: 222 passed。
 
 - [ ] **Step 6: 提交**
 
@@ -887,7 +887,7 @@ Expected: passed。
 - [ ] **Step 5: 跑全量套件**
 
 Run: `.venv/Scripts/python -m pytest -q`
-Expected: 223 + 7 = 230 passed。
+Expected: 222 + 7 = 229 passed。
 
 - [ ] **Step 6: 提交**
 
@@ -1115,7 +1115,7 @@ Expected: passed。
 - [ ] **Step 5: 跑全量套件**
 
 Run: `.venv/Scripts/python -m pytest -q`
-Expected: 230 passed（本任务只改前端与 bundle 断言，测试函数数不变）。
+Expected: 229 passed（本任务只改前端与 bundle 断言，测试函数数不变）。
 
 - [ ] **Step 6: 提交**
 
@@ -1239,7 +1239,7 @@ Expected: passed（eval 执行器自检仍为零 token）。
 - [ ] **Step 5: 跑全量套件并核对计数**
 
 Run: `.venv/Scripts/python -m pytest -q`
-Expected: 230 passed（本任务只改 README / eval 数据与既有断言，测试函数数不变）；若与 README 中写的数字不一致，以本次输出为准改 README，再跑一遍。
+Expected: 229 passed（本任务只改 README / eval 数据与既有断言，测试函数数不变）；若与 README 中写的数字不一致，以本次输出为准改 README，再跑一遍。
 
 - [ ] **Step 6: 离线冒烟回归**
 
