@@ -1,6 +1,6 @@
 """工具契约层：模型可见的工具注册表、JSON Schema 与统一调度入口。
 
-安全契约是结构性的：只有 5 个只读工具与 2 个「暂存提案」工具进入注册表，
+安全契约是结构性的：只有 6 个只读工具、2 个「暂存提案」工具与 1 个记忆写入工具进入注册表，
 `apply_change` / `reject_change` 等写生效能力不存在于本模块，
 模型没有任何调用途径。任何执行失败（参数非法、找不到、未知工具、内部异常）
 都以结构化错误 dict 返回给模型，绝不向外抛异常打断整轮对话。
@@ -8,12 +8,13 @@
 
 import json
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from .backend import MerchantBackend
 from .knowledge import MAX_PASSAGE_CHARS, KnowledgeIndex
+from .memory import MemoryStore
 from .types import ChangeProposal, StockItem
 
 __all__ = ["TOOLS", "TOOL_SCHEMAS", "ToolSpec", "dispatch_tool"]
@@ -53,6 +54,11 @@ class PromoArgs(BaseModel):
 class SearchPolicyArgs(BaseModel):
     query: str = Field(min_length=1, pattern=r"\S")
     top_k: int = Field(default=3, ge=1, le=5)
+
+
+class SaveMemoryArgs(BaseModel):
+    content: str = Field(min_length=4, max_length=200, pattern=r"\S")
+    category: Literal["preference", "fact", "constraint"] = "fact"
 
 
 @dataclass
@@ -119,6 +125,12 @@ def _search_policy(a: SearchPolicyArgs, b: MerchantBackend,
         for p in passages]}
 
 
+def _save_memory(a: SaveMemoryArgs, store: MemoryStore) -> dict:
+    memory, duplicate = store.save(a.content, a.category)
+    return {"id": memory.id, "content": memory.content,
+            "category": memory.category, "duplicate": duplicate}
+
+
 def _propose_price_change(a: PriceChangeArgs, b: MerchantBackend) -> dict:
     product = b.get_product(a.sku)
     if product is None:
@@ -165,6 +177,7 @@ TOOLS: dict[str, ToolSpec] = {s.name: s for s in [
     ToolSpec("propose_price_change", "提交调价提案（不生效，需人工审批）。必须给出理由与数据证据。", PriceChangeArgs, _propose_price_change),
     ToolSpec("propose_promo_campaign", "提交促销活动提案（不生效，需人工审批）。必须给出理由与数据证据。", PromoArgs, _propose_promo_campaign),
     ToolSpec("search_policy", "检索平台规则与政策知识库（价格保护、退换货、大促报名、违规处罚、发票）。涉及规则/政策的问题必须先查再答，并在回答中标注出处。", SearchPolicyArgs, _search_policy),
+    ToolSpec("save_memory", "记录跨会话仍成立的商家偏好、事实或约束；一次性任务指令不记录。", SaveMemoryArgs, _save_memory),
 ]}
 
 TOOL_SCHEMAS = [
@@ -175,7 +188,8 @@ TOOL_SCHEMAS = [
 
 
 def dispatch_tool(name: str, args: dict | str, backend: MerchantBackend,
-                  knowledge: KnowledgeIndex | None = None) -> dict:
+                  knowledge: KnowledgeIndex | None = None,
+                  memory_store: MemoryStore | None = None) -> dict:
     """校验参数并执行工具；所有失败都转成结构化错误，不向外抛异常。"""
     spec = TOOLS.get(name)
     if spec is None:
@@ -199,6 +213,10 @@ def dispatch_tool(name: str, args: dict | str, backend: MerchantBackend,
             if knowledge is None:
                 return {"error": "tool_failed", "message": "知识库未初始化"}
             return spec.handler(parsed, backend, knowledge)
+        if name == "save_memory":
+            if memory_store is None:
+                return {"error": "tool_failed", "message": "记忆未初始化"}
+            return spec.handler(parsed, memory_store)
         return spec.handler(parsed, backend)
     except LookupError as e:
         return {"error": "not_found", "message": str(e)}

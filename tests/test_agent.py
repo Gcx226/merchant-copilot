@@ -352,3 +352,40 @@ async def test_failed_search_policy_does_not_emit_tool_result():
     assert "turn_complete" in types
     assert events[-1] == {"type": "turn_complete", "reason": "end_turn"}
     assert _tool_replies(msgs)["t1"]["error"] == "tool_failed"
+
+
+# --- 追加：save_memory 与 memory_saved 事件（仅成功时发） ---
+
+
+async def test_save_memory_emits_memory_saved_event():
+    from adapters.sqlite.memory_store import SqliteMemoryStore
+
+    backend = SQLiteMerchantBackend(":memory:")
+    store = SqliteMemoryStore(backend.conn)
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "save_memory",
+                          "arguments": {"content": "不接受到 8 折以下",
+                                        "category": "constraint"}}]}],
+        [{"text": "记住了"}],
+    ])
+    agent = Agent(backend, llm, "sys", memory_store=store)
+    msgs = []
+    events = await collect(agent, msgs, "记一下：不接受到 8 折以下")
+    assert [e["type"] for e in events] == [
+        "tool_call", "memory_saved", "text_delta", "turn_complete"]
+    assert events[1] == {"type": "memory_saved", "content": "不接受到 8 折以下",
+                         "category": "constraint", "duplicate": False}
+    # 事件发出前工具回复已进历史：模型下一轮看到的是真实结果
+    tool_msg = [m for m in msgs if m["role"] == "tool"][0]
+    assert json.loads(tool_msg["content"])["id"] == store.list_active()[0].id
+
+
+async def test_failed_save_memory_does_not_emit_event():
+    llm = ScriptedLLM([
+        [{"tool_calls": [{"id": "t1", "name": "save_memory",
+                          "arguments": {"content": "主打户外用品"}}]}],
+        [{"text": "记忆暂不可用"}],
+    ])
+    agent = Agent(SQLiteMerchantBackend(":memory:"), llm, "sys")
+    events = await collect(agent, [], "记住主打户外用品")
+    assert "memory_saved" not in [e["type"] for e in events]

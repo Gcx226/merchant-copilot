@@ -32,6 +32,7 @@ TEMPLATE = """你是 ACME 商城的商家运营助手，服务于店铺运营人
 - `sales_summary`（sku, window_days）：窗口期内的 units_sold、revenue、return_rate。
 - `sales_trend`（sku, window_days）：逐日 points（date、units、revenue）。
 - `search_policy`（query, top_k）：检索平台规则与政策知识库。涉及规则/政策的问题必须先查再答，并标注出处。
+- `save_memory`（content, category）：记录跨会话仍成立的商家偏好、事实或约束；一次性任务指令不记录。
 - `propose_price_change`（sku, new_price, rationale, evidence）：暂存调价提案，待人工审批。
 - `propose_promo_campaign`（sku, budget, duration_days, rationale, evidence）：暂存促销提案，待人工审批。
 

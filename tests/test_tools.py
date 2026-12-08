@@ -8,7 +8,7 @@ from core.merchant_agent.tools import TOOLS, TOOL_SCHEMAS, dispatch_tool
 
 EXPECTED_TOOLS = {"list_products", "get_stock", "sales_summary",
                   "sales_trend", "propose_price_change", "propose_promo_campaign",
-                  "search_policy"}
+                  "search_policy", "save_memory"}
 
 
 class SpyBackend(SQLiteMerchantBackend):
@@ -19,7 +19,7 @@ class SpyBackend(SQLiteMerchantBackend):
 def test_registry_excludes_write_effect_tools():
     assert "apply_change" not in TOOLS
     assert set(TOOLS) == EXPECTED_TOOLS
-    assert len(TOOL_SCHEMAS) == 7
+    assert len(TOOL_SCHEMAS) == 8
 
 
 def test_invalid_arguments_return_structured_error():
@@ -271,3 +271,46 @@ def test_search_policy_truncates_long_passage_to_400_chars(tmp_path):
     r = dispatch_tool("search_policy", {"query": "退货"}, SpyBackend(":memory:"), index)
     text = r["passages"][0]["text"]
     assert len(text) == 401 and text.endswith("…")
+
+
+def test_save_memory_persists_through_store():
+    from adapters.sqlite.memory_store import SqliteMemoryStore
+
+    backend = SpyBackend(":memory:")
+    store = SqliteMemoryStore(backend.conn)
+    r = dispatch_tool("save_memory",
+                      {"content": "不接受到 8 折以下", "category": "constraint"},
+                      backend, memory_store=store)
+    assert r["duplicate"] is False and r["category"] == "constraint"
+    assert [m.content for m in store.list_active()] == ["不接受到 8 折以下"]
+
+
+def test_save_memory_duplicate_is_flagged():
+    from adapters.sqlite.memory_store import SqliteMemoryStore
+
+    backend = SpyBackend(":memory:")
+    store = SqliteMemoryStore(backend.conn)
+    first = dispatch_tool("save_memory", {"content": "主打户外用品"},
+                          backend, memory_store=store)
+    second = dispatch_tool("save_memory", {"content": "主打户外用品"},
+                           backend, memory_store=store)
+    assert second["duplicate"] is True and second["id"] == first["id"]
+
+
+def test_save_memory_requires_store():
+    r = dispatch_tool("save_memory", {"content": "主打户外用品"},
+                      SpyBackend(":memory:"))
+    assert r["error"] == "tool_failed" and "记忆未初始化" in r["message"]
+
+
+def test_save_memory_rejects_invalid_arguments():
+    backend = SpyBackend(":memory:")
+    from adapters.sqlite.memory_store import SqliteMemoryStore
+
+    store = SqliteMemoryStore(backend.conn)
+    short = dispatch_tool("save_memory", {"content": "  "}, backend, memory_store=store)
+    bad_cat = dispatch_tool("save_memory",
+                            {"content": "主打户外用品", "category": "secret"},
+                            backend, memory_store=store)
+    assert short["error"] == "invalid_argument"
+    assert bad_cat["error"] == "invalid_argument"

@@ -11,6 +11,8 @@
 - `{"type": "change_proposal", "change": dict}`：工具暂存了待审批提案；
 - `{"type": "tool_result", "name": str, "citations": [{doc, section}]}`：检索命中的引用标题
   （只带标题不带全文；仅在 `search_policy` 成功返回 `passages` 时发，工具错误不发）；
+- `{"type": "memory_saved", "content": str, "category": str, "duplicate": bool}`：
+  刚写入一条长期记忆（仅 `save_memory` 成功时发；重复写也发，`duplicate` 标示）；
 - `{"type": "error", "message": str}`：仅用于「触顶步数」等流程性提示；
 - `{"type": "turn_complete", "reason": "end_turn" | "max_steps"}`：本轮结束。
 
@@ -30,6 +32,7 @@ from typing import AsyncIterator
 from .backend import MerchantBackend
 from .knowledge import KnowledgeIndex
 from .llm import LLMClient
+from .memory import MemoryStore
 from .tools import TOOL_SCHEMAS, dispatch_tool
 
 __all__ = ["Agent"]
@@ -47,11 +50,12 @@ def _dumps(payload) -> str:
 class Agent:
     def __init__(self, backend: MerchantBackend, llm: LLMClient,
                  system_prompt: str, *, knowledge: KnowledgeIndex | None = None,
-                 max_steps: int = 8):
+                 memory_store: MemoryStore | None = None, max_steps: int = 8):
         self.backend = backend
         self.llm = llm
         self.system_prompt = system_prompt
         self.knowledge = knowledge
+        self.memory_store = memory_store
         # max_steps 数的是「模型调用次数」，不是工具调用次数：
         # 单次模型调用可以带回多条工具调用，仍只算一步。
         self.max_steps = max_steps
@@ -60,7 +64,7 @@ class Agent:
         """执行单条工具调用；连措辞外的意外异常也转成结构化错误，绝不打断整轮。"""
         try:
             return dispatch_tool(call["name"], call["arguments"], self.backend,
-                                 self.knowledge)
+                                 self.knowledge, self.memory_store)
         except Exception as e:  # dispatch_tool 已吞掉全部预期异常，这里是最后一道兜底
             return {"error": "tool_failed", "message": f"{type(e).__name__}: {e}"}
 
@@ -126,6 +130,11 @@ class Agent:
                         yield {"type": "tool_result", "name": "search_policy",
                                "citations": [{"doc": p["doc"], "section": p["section"]}
                                              for p in result["passages"]]}
+                    elif call["name"] == "save_memory" and "id" in result:
+                        yield {"type": "memory_saved",
+                               "content": result["content"],
+                               "category": result["category"],
+                               "duplicate": result["duplicate"]}
             finally:
                 # 不用 except 捕获：GeneratorExit/取消照常向上传播，这里只补历史。
                 for call in tool_calls:
