@@ -19,3 +19,6 @@ def test_readme_covers_required_sections():
     # 护栏阈值以正文数字写死：改规则时文档会被同一处提醒（源头在 guardrails.py）
     for threshold in ("7 折", "20%", "≤ 5000 元"):
         assert threshold in text
+    # RAG：知识库章节与目录行必须留在正文里
+    assert "知识库" in text
+    assert "knowledge/" in text

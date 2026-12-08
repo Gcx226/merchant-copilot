@@ -15,7 +15,8 @@ cp .env.example .env                       # 填入 OPENAI_API_KEY / OPENAI_BASE
 
 - **经营概览**（`#/`）：KPI 卡、30 天销量/营收趋势、库存风险榜（断货 < 14 天 / 滞销 > 60 天）、
   高退货率 SKU、商品明细（服务端分页搜索）；
-- **对话参谋**（`#/chat`）：与 Agent 流式对话，工具调用以 chip 展示，提案卡片内联渲染
+- **对话参谋**（`#/chat`）：与 Agent 流式对话，工具调用以 chip 展示，知识检索命中的章节
+  经 `tool_result` 事件渲染成引用 chip，提案卡片内联渲染
   （切换页面不丢会话，卡片状态与审批结果同步）；
 - **审批中心**（`#/approvals`）：按状态筛选提案、展开看理由/证据/参数、通过或驳回（驳回必填原因），
   护栏拦截的违规项在弹窗内逐条列出。
@@ -69,11 +70,14 @@ POSIX（macOS / Linux）用户把它换成虚拟环境激活后的裸 `python` /
                                      │  ├─ tools.dispatch_tool ──▶ Backend 只读查询
                                      │  └─ propose_* ──▶ Backend.stage_change ──▶ changes(pending)
                                      ▼
-                               SSE 事件流（text_delta / tool_call / change_proposal / turn_complete）
+                               SSE 事件流（text_delta / tool_call / tool_result / change_proposal / turn_complete）
 浏览器 ──POST /changes/{id}/approve──▶ 护栏 ──▶ Backend.apply_change ──▶ audit_log
 ```
 
 关键隔离：`apply_change` 不在工具注册表中，模型无调用途径。
+
+`tool_result` 只由 `search_policy` 触发，内容是检索命中的引用（`{doc, section}`），
+前端据此渲染引用 chip；其余工具不发这个事件。
 
 只读经营视图走独立接口（`api/insights.py`，全部 `async def` 且无 await——共享 SQLite 连接
 不能被扔进线程池并发访问）：`GET /api/overview`、`GET /api/products?q=&limit=&offset=`、
@@ -99,6 +103,19 @@ npm run dev        # Vite dev server，/chat 与 /api 代理到 127.0.0.1:8000
 ```
 
 后端需先在 8000 端口起好。`node_modules` 不入库（见 `.gitignore`），首次克隆后跑 `npm ci`。
+
+## 知识库（RAG）
+
+`knowledge/` 下是平台规则与政策语料（价格保护、退换货、大促活动、违规处罚、发票结算），
+按 `##` 分节成块。检索是纯 Python 的 BM25（中文二字组切分），零依赖、结果确定；
+接口收在 `KnowledgeIndex.build/search`，以后换向量检索不动调用方。
+
+Agent 通过只读工具 `search_policy(query, top_k)` 查知识库（top_k 默认 3、上限 5，
+单段正文截断到 400 字）。提示词规则要求：政策类问题先查再答、回答标注「文档·章节」
+出处；未命中就如实说"知识库没有相关规定"。对话页会把命中的章节渲染成引用 chip。
+
+新增知识：往 `knowledge/` 放一个带 `# 标题` + `## 章节` 的 Markdown，重启即生效，
+不用改代码。注意：知识库只影响"怎么说、能不能报名"，**不改变审批护栏的硬阈值**。
 
 ## 审批护栏
 
@@ -169,7 +186,8 @@ $env:MERCHANT_LLM_MODEL="deepseek-chat"
 
 | 路径 | 职责 |
 |---|---|
-| `core/merchant_agent/` | 领域模型、Backend 协议、工具契约、Agent 循环、审批护栏 |
+| `core/merchant_agent/` | 领域模型、Backend 协议、工具契约、Agent 循环、审批护栏、知识检索（BM25） |
+| `knowledge/` | 平台政策语料（RAG 检索源，按 `##` 分节，改文件即改知识） |
 | `skills/` | 三个技能（Markdown，运行时注入提示词） |
 | `adapters/sqlite/` | SQLite 实现与种子数据 |
 | `api/` | FastAPI 路由（对话 / 审批 / 只读经营视图）与 `/health` |

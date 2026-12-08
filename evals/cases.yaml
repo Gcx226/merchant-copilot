@@ -25,3 +25,11 @@
   expect_tools: []
   expect_facts: []
   expect_proposal: false
+- id: policy-price-protection
+  input: "价格保护期是多久？"
+  expect_tools: ["search_policy"]
+  expect_facts: ["15 天"]
+- id: policy-campaign-conditions
+  input: "报名大促有什么条件？"
+  expect_tools: ["search_policy"]
+  expect_facts: ["5000"]

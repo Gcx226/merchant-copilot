@@ -98,16 +98,19 @@ if __name__ == "__main__":
     import sys
 
     from adapters.sqlite.backend import SQLiteMerchantBackend
+    from core.merchant_agent.knowledge import KnowledgeIndex
     from core.merchant_agent.llm import OpenAIChatClient
     from core.merchant_agent.prompt import build_system_prompt
 
     async def _main():
         cases = load_cases(Path(__file__).with_name("cases.yaml"))
         prompt = build_system_prompt(Path(__file__).parent.parent / "skills")
+        knowledge = KnowledgeIndex.build(Path(__file__).parent.parent / "knowledge")
         llm = OpenAIChatClient()
         # 每条用例一个新后端，与测试一致：用例之间不共享库存/提案状态。
         result = await run_cases(
-            cases, lambda: Agent(SQLiteMerchantBackend(":memory:"), llm, prompt))
+            cases, lambda: Agent(SQLiteMerchantBackend(":memory:"), llm, prompt,
+                                 knowledge=knowledge))
         print(f"total={result['total']} tool_acc={result['tool_accuracy']:.2f} "
               f"proposal_acc={result['proposal_accuracy']:.2f} "
               f"fact_hit={result['fact_hit_rate']:.2f} avg_steps={result['avg_steps']:.1f}")
